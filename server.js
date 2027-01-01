@@ -1,3 +1,4 @@
+import { publicController } from "./controller.js";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
 import crypto from "node:crypto";
@@ -38,6 +39,7 @@ app.use((req, res, next) => {
   });
   next();
 });
+app.get("/.well-known/mailtunnel-controller.pub", publicController);
 app.get("/health", async (req, res) => {
   await one("select 1");
   res.json({
