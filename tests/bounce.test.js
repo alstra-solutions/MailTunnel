@@ -168,6 +168,23 @@ test(
       ),
       554,
     );
+    await add("Domains", "example.org", {});
+    const contact = "abuse@bounce.example.org";
+    const plainReport =
+      "From: person@example.net\r\nSubject: abuse\r\n\r\nPlease investigate person@example.net";
+    await rejects(
+      send("abuse@bounce.invalid.org", plainReport, "person@example.net"),
+      550,
+    );
+    for (let i = 0; i < 2; i++)
+      assert.match(
+        (await send(contact, plainReport, "person@example.net")).response,
+        /^250/,
+      );
+    const complaints = await q("select * from complaints");
+    assert.equal(complaints.length, 1);
+    assert.equal(complaints[0].delivery, null);
+    assert.ok(!complaints[0].note.includes("@"));
     outage = true;
     await rejects(send(), 451);
     assert.equal(calls, 2);

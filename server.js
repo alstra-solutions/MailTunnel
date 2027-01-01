@@ -1,4 +1,7 @@
 import { activate, activationReceipt } from "./activation.js";
+import { publicReports, reviewSQL, review } from "./complaints.js";
+import { verified, sample } from "./tester.js";
+import { zones } from "./health.js";
 import {
   config as bounceConfig,
   reports,
@@ -43,6 +46,7 @@ import { domain } from "./dns.js";
 import { hookSchema, notify } from "./hooks.js";
 retryPolicy();
 await init();
+
 const manageUpdate = updateManager({ db: { find, one }, dispatch, env });
 await q(hookSchema);
 await q(inboundSchema);
@@ -116,6 +120,7 @@ app.get("/health", async (req, res) => {
   });
 });
 reports(app, dispatch);
+publicReports(app);
 app.use(express.json({ limit: "26mb" }));
 auth(app);
 import { account } from "./account.js";
@@ -240,11 +245,43 @@ app.delete(base + "/scheduled/:ref", async (req, res) => {
     data: null,
   });
 });
+app.get("/admin/tester", async (req, res) => res.json(await verified()));
+app.post(
+  "/admin/tester",
+  rateLimit({ windowMs: 60000, limit: 5 }),
+  async (req, res) => {
+    const { sender } = req.body;
+    if (!(await verified()).includes(sender)) throw Error();
+    const { id, message } = sample(sender);
+    const job = await prepare(message, "admin-tester");
+    await enqueue([job]);
+    res.json({
+      id,
+      ref: job.ref,
+      ...(await one("select state from deliveries where ref=$1", [job.ref])),
+    });
+  },
+);
+app.post("/admin/review", async (req, res) => {
+  await review(req.body);
+  res.json({});
+});
 let activity =
   "select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check from deliveries join messages using(ref) order by created desc";
 app.get("/admin/data", async (req, res) => {
   let mailbox = await get("Mailbox");
   res.json({
+    complaintStats: await one(
+      "select count(*)::int total,count(*) filter(where resolution='pending')::int pending,count(distinct delivery)::int correlated,count(*) filter(where resolution='suppress')::int blocked from complaints",
+    ),
+    complaints: await q(
+      reviewSQL
+        .replace("select c.id", "select c.note,c.id")
+        .replace(
+          "order by received",
+          "order by (resolution='pending') desc, received",
+        ) + " limit 100",
+    ),
     resources: await q(
       "select kind,name,detail-'hash'-'private'-'secret'-'smtpHash'-'callback_url' detail from resources order by name",
     ),
@@ -292,11 +329,15 @@ app.get("/admin/dns", async (req, res) => {
         ],
       });
     }
-  res.json(records);
+  res.json(await zones(records));
 });
 app.get("/admin/export/:kind", async (req, res) => {
   let rows = await q(
-    req.params.kind === "suppressed" ? "select * from suppressed" : activity,
+    req.params.kind === "complaints"
+      ? reviewSQL
+      : req.params.kind === "suppressed"
+        ? "select * from suppressed"
+        : activity,
   );
   res
     .attachment("export.csv")
@@ -490,6 +531,13 @@ async function loop(fn, ms) {
 }
 loop(tick, 2000);
 loop(scan, 300000);
+loop(
+  () =>
+    q(
+      "update complaints set note=null where note is not null and received<now()-interval '30 days'",
+    ),
+  86400000,
+);
 loop(notify, 1000);
 
 loop(async () => {

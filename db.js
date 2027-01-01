@@ -28,6 +28,14 @@ alter table messages add column if not exists resent_from text;
 create index if not exists resends on messages(created) where resent_from is not null;
 create index if not exists sender_usage on messages(split_part(sender,'@',2),created);
 create table if not exists deliveries(id text primary key,ref text references messages,recipient text,state text default 'queued',due timestamptz default now(),attempts int default 0,opened timestamptz,clicked timestamptz,links jsonb default '[]',events jsonb default '[]',unique(ref,recipient));
+
+alter table deliveries add column if not exists complaint_hash text;
+create unique index if not exists complaint_token on deliveries(complaint_hash) where complaint_hash is not null;
+create table if not exists complaints(
+ id text primary key, fingerprint text unique not null, delivery text references deliveries(id) on delete set null,
+ channel text not null, category text not null, note text, received timestamptz default now(),
+ resolution text default 'pending', reviewed timestamptz);
+create index if not exists complaint_time on complaints(received desc);
 alter table deliveries add column if not exists bounce_hash text;
 create unique index if not exists bounce_token on deliveries(bounce_hash) where bounce_hash is not null;
 create table if not exists bounce_reports(delivery text references deliveries(id) on delete cascade,action text,status text,received timestamptz default now(),primary key(delivery,action,status));

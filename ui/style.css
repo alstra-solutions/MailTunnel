@@ -305,3 +305,76 @@ header button {
     padding: 26px;
   }
 }
+.zone h2 {
+  color: #ac3908;
+  overflow-wrap: anywhere;
+}
+.zone h3 {
+  font-size: 16px;
+  font-weight: 600;
+  margin-top: 22px;
+}
+.zone .panel {
+  padding: 16px;
+  white-space: normal;
+}
+.dns-grid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+}
+.dns-field {
+  min-width: 0;
+  margin: 10px 0;
+}
+.dns-field dt {
+  color: #64574e;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.dns-field dd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: #faf8f6;
+  border-radius: 8px;
+  padding: 7px;
+}
+.dns-field code {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.panel select {
+  display: block;
+  background: white;
+  border: 1px solid #ccc;
+  border-radius: 7px;
+  max-width: 100%;
+  margin: 8px 0 16px;
+  padding: 8px;
+}
+button:focus-visible,
+a:focus-visible,
+select:focus-visible {
+  outline: 3px solid #b43e06;
+  outline-offset: 2px;
+}
+.zone {
+  padding: 0;
+}
+@media (max-width: 540px) {
+  .heading h1 {
+    font-size: 21px;
+  }
+  .heading {
+    gap: 10px;
+  }
+  .panel {
+    padding: 15px;
+  }
+  .online {
+    display: none;
+  }
+}

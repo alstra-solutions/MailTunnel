@@ -1,3 +1,4 @@
+import { Records, Tester, Complaints } from "./tools";
 import { pairFields, pairingLink } from "../pairing.js";
 import { Editor } from "./editor";
 import React, { useEffect, useState } from "react";
@@ -59,6 +60,8 @@ const pages = {
   Overview: Layers,
   Activity,
   Deliverability: ChartColumn,
+  "Deliverability Tester": Mail,
+  Complaints: ShieldOff,
   Domains: Globe,
   Identities: AtSign,
   "Exit Nodes": Route,
@@ -431,6 +434,13 @@ function App() {
                   </div>
                 ))}
               </div>
+              <button className="step" onClick={() => go("Complaints")}>
+                Complaints · {data.complaintStats.total} reports ·{" "}
+                {data.complaintStats.pending} pending ·{" "}
+                {data.complaintStats.correlated} linked deliveries ·{" "}
+                {data.complaintStats.blocked} suppression decisions{" "}
+                <ArrowRight />
+              </button>
               {page === "Overview" && (
                 <div className="panel">
                   <h2>Connect your first sender</h2>
@@ -498,26 +508,9 @@ function App() {
               />
             </>
           )}
-          {page === "DNS Health" && (
-            <>
-              <p>
-                Publish a single SPF policy per hostname. Keep SMTP and exit
-                records DNS-only. Identity checks use their sender domain.
-              </p>
-              {dns.length
-                ? dns.map((r, i) => (
-                    <div className="panel" key={i}>
-                      <b className={"tag " + (r.ok ? "accepted" : "failed")}>
-                        {r.ok ? "Pass" : "Check"}
-                      </b>{" "}
-                      {r.scope} · {r.type} · {r.name}
-                      <pre>{r.value}</pre>
-                      <p>Observed {r.actual.join(" · ") || "unavailable"}</p>
-                    </div>
-                  ))
-                : "Checking records…"}
-            </>
-          )}
+          {page === "DNS Health" && <Records records={dns} />}
+          {page === "Deliverability Tester" && <Tester api={api} data={data} />}
+          {page === "Complaints" && <Complaints data={data} save={save} />}
           {page === "Exit Nodes" && (
             <div className="panel">
               <h2>Pair an installed exit</h2>
@@ -552,11 +545,11 @@ function App() {
                   New exits are paused. Verify the signature, authorize SPF,
                   then review DNS Health and queued recipients before enabling
                   delivery. Set a DNS-only A record and matching provider PTR.
-                  Open TCP 80 and 443, allow outbound 25 and 853. Replace the
-                  example host below.
+                  Open TCP 80 and 443, allow outbound 25 and 853. Enter the new
+                  hostname at the prompt.
                 </p>
                 <pre>
-                  {'git clone https://github.com/alstra-solutions/MailTunnel-Exit.git\ncd MailTunnel-Exit\nprintf "%s\\n" "EXIT_HOST=mx.example.org" "CONTROLLER_KEY=' +
+                  {'git clone https://github.com/alstra-solutions/MailTunnel-Exit.git\ncd MailTunnel-Exit\nread -rp "New DNS-only hostname: " EXIT_HOST\nprintf "%s\\n" "EXIT_HOST=$EXIT_HOST" "CONTROLLER_KEY=' +
                     controller +
                     '" > .env\ndocker compose up -d --build'}
                 </pre>
@@ -748,7 +741,11 @@ function App() {
                   ? "Exit receiver · " +
                     (data.bounce.exits.join(", ") || "all verified exits") +
                     " · " +
-                    (data.bounce.shared || "bounce subdomain of each sender")
+                    (data.bounce.shared ||
+                      items("Domains")
+                        .map((x) => "bounce." + x.name)
+                        .join(", ") ||
+                      "Add a sender domain")
                   : "External mailbox mode · exit listener disabled"}
               </p>
               <details>
@@ -773,13 +770,13 @@ function App() {
               <h2>Bounce mailbox</h2>
               <p>
                 Immediate SMTP failures are recorded automatically. To track
-                later bounces, enter a dedicated mailbox such as
-                bounces@example.org and its IMAP credentials (TLS port 993). Its
-                provider must deliver bounces+tag@example.org to that same inbox
-                and preserve the tagged To address. Only mailbox mode uses the
-                mailbox domain as the SPF envelope sender. SMTP on port 465 is
-                optional for credential verification. Current mailbox ·{" "}
-                {data.mailbox || "unconfigured"}
+                later bounces, enter a dedicated mailbox and its IMAP
+                credentials (TLS port 993). Its provider must deliver{" "}
+                {data.mailbox?.replace("@", "+tag@") || "plus-tagged addresses"}{" "}
+                to that same inbox and preserve the tagged To address. Only
+                mailbox mode uses the mailbox domain as the SPF envelope sender.
+                SMTP on port 465 is optional for credential verification.
+                Current mailbox · {data.mailbox || "unconfigured"}
               </p>
               {form("Mailbox")}
               <Button

@@ -1,3 +1,5 @@
+import { annotate } from "./complaints.js";
+import { hash } from "./db.js";
 import { config as bounceConfig, returnPath, receivers } from "./bounce.js";
 import { retryPolicy } from "./retry.js";
 import { enforceLimits } from "./limits.js";
@@ -75,6 +77,7 @@ export async function prepare(m, owner, envelope) {
   for (let [key, value] of Object.entries(m.headers || {})) {
     if (
       !/^(x-[a-z0-9-]+|list-(unsubscribe(-post)?|id|help))$/i.test(key) ||
+      /^x-(report-abuse|abuse-contact)$/i.test(key) ||
       typeof value !== "string" ||
       /[\r\n]/.test(value)
     )
@@ -243,7 +246,7 @@ export async function dispatch(node, job) {
     ),
   );
 }
-export async function compose(row, dkim) {
+export async function compose(row, dkim, report) {
   let body = { ...row.body },
     links = [];
   if (body.tracking && body.html) {
@@ -265,6 +268,14 @@ export async function compose(row, dkim) {
       "/o/" +
       row.id +
       '">';
+  }
+  if (report) {
+    annotate(body, report.token, report.contact, dkim.domainName);
+    dkim = {
+      ...dkim,
+      headerFieldNames:
+        "From:Sender:Reply-To:Subject:Date:Message-ID:To:Cc:MIME-Version:Content-Type:Content-Transfer-Encoding:Content-ID:Content-Description:Resent-Date:Resent-From:Resent-Sender:Resent-To:Resent-Cc:Resent-Message-ID:In-Reply-To:References:List-Id:List-Help:List-Unsubscribe:List-Unsubscribe-Post:List-Subscribe:List-Post:List-Owner:List-Archive:OTP-Token:X-Report-Abuse:X-Abuse-Contact:CFBL-Address:CFBL-Feedback-ID",
+    };
   }
   let { message } = await nodemailer
     .createTransport({
@@ -351,34 +362,43 @@ export async function tick({ inspect = health, send = dispatch } = {}) {
   } catch {
     return hold("Recipient MX");
   }
-  let { raw, links } = await compose(row, {
-    domainName: sender,
-    keySelector: "mt",
-    privateKey: keys.private,
-  });
+  const report = { token: random(24) };
   let mailbox = (await get("Mailbox"))?.address;
   const cfg = bounceConfig();
   let path;
   if (cfg) {
     const targets = await receivers(cfg);
     if (!targets.length) return hold("Bounce receiver");
-    for (const receiver of targets)
-      if (
-        !(await dispatch(receiver, { bounceReady: true }).catch(() => null))
-          ?.ready
-      )
-        return hold("Bounce receiver");
+    let abuse = true;
+    for (const receiver of targets) {
+      const response = await dispatch(receiver, { bounceReady: true }).catch(
+        () => null,
+      );
+      if (!response?.ready) return hold("Bounce receiver");
+      abuse &&= response.abuse === true;
+    }
     path = returnPath(sender, cfg);
+    if (abuse) report.contact = "abuse@" + path.address.split("@")[1];
   }
+  let { raw, links } = await compose(
+    row,
+    {
+      domainName: sender,
+      keySelector: "mt",
+      privateKey: keys.private,
+    },
+    report,
+  );
   if (
     !(await one(
-      `update deliveries set state='sending',next_check=null,waiting_for=null,due=now(),attempts=attempts+1,links=$2,bounce_hash=$5 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
+      `update deliveries set state='sending',next_check=null,waiting_for=null,due=now(),attempts=attempts+1,links=$2,bounce_hash=$5,complaint_hash=$6 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
       [
         row.id,
         JSON.stringify(links),
         node.name,
         node.detail.ip,
         path?.digest || null,
+        hash(report.token),
       ],
     ))
   )

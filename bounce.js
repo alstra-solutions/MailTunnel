@@ -1,3 +1,4 @@
+import { abuseMail } from "./complaints.js";
 import { authenticatedReport, recordReport } from "./report-trust.js";
 import nodemailer from "nodemailer";
 import { domain } from "./dns.js";
@@ -82,6 +83,9 @@ async function parseReport(source, recipient, address, get) {
     };
 }
 export async function receive(body, cfg, dispatch, get) {
+  const abuse =
+    typeof body.address === "string" &&
+    /^abuse@[a-z0-9.-]{1,190}$/.test(body.address);
   if (
     !cfg ||
     typeof body.exit !== "string" ||
@@ -89,11 +93,26 @@ export async function receive(body, cfg, dispatch, get) {
     typeof body.nonce !== "string" ||
     !/^[a-f0-9]{64}$/.test(body.nonce) ||
     typeof body.address !== "string" ||
-    !/^b-[0-9a-f]{48}@[a-z0-9.-]{1,190}$/.test(body.address)
+    (!abuse && !/^b-[0-9a-f]{48}@[a-z0-9.-]{1,190}$/.test(body.address))
   )
     return 422;
   const node = await find("Exit Nodes", body.exit);
   if (!node?.verified) return 503;
+  if (abuse) {
+    const zone = body.address.split("@")[1];
+    if (
+      cfg.shared
+        ? zone !== cfg.shared
+        : !zone.startsWith("bounce.") || !(await find("Domains", zone.slice(7)))
+    )
+      return 422;
+    const proof = await dispatch(
+      { name: body.exit, detail: node },
+      { confirmBounce: hash(JSON.stringify(body)) },
+    );
+    if (proof?.confirmed !== true) return 503;
+    return body.source === undefined ? 204 : abuseMail(body.source, zone);
+  }
   const row = await one(
     "select id,state,recipient,sender from deliveries join messages using(ref) where bounce_hash=$1",
     [hash(body.address)],

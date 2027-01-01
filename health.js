@@ -51,6 +51,7 @@ export async function spfPreview(name, ips) {
       type: "TXT",
       actual,
       ok: plan.ok,
+      choices: [plan.direct, plan.include].filter(Boolean),
       value: [
         plan.ok
           ? "Authorized. No change needed. Alternatives for reference only."
@@ -104,7 +105,12 @@ export async function health(sender, node) {
   let ips = await authorized();
   if (!sender) {
     for (let name of [host, smtpHost])
-      await check("Service", name, "A", env.PUBLIC_IP || "Public IPv4");
+      await check(
+        "Service",
+        name,
+        "A",
+        env.PUBLIC_IP || "Set PUBLIC_IP to check IPv4",
+      );
     let policy = sharedValue(ips);
     await check(
       "Shared SPF · optional",
@@ -210,4 +216,42 @@ export async function bounceRecords(name, targets, resolve = lookup) {
     });
   }
   return records;
+}
+
+// Discover the actual delegation, including hosted subzones and private suffixes.
+export async function zones(records, resolve = lookup) {
+  const cache = new Map();
+  async function zone(name) {
+    if (!name.includes(".")) return null;
+    if (!cache.has(name))
+      cache.set(
+        name,
+        (async () => {
+          try {
+            if ((await resolve(name, "SOA", true)).length) return name;
+          } catch (e) {
+            if (e.message !== "NXDOMAIN") return null;
+          }
+          return zone(name.slice(name.indexOf(".") + 1));
+        })(),
+      );
+    return cache.get(name);
+  }
+  return Promise.all(
+    records.map(async (r) => {
+      const reverse = r.type === "PTR";
+      const owner = reverse ? null : await zone(r.name);
+      return {
+        ...r,
+        zone: reverse ? "Reverse DNS · IP provider" : owner,
+        relative: reverse
+          ? null
+          : owner === r.name
+            ? "@"
+            : owner
+              ? r.name.slice(0, -owner.length - 1)
+              : null,
+      };
+    }),
+  );
 }

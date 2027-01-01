@@ -5,7 +5,7 @@ import { SMTPServer } from "smtp-server";
 import { simpleParser } from "mailparser";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
-import { find, hash, get, one, smtpHost } from "./db.js";
+import { q, random, find, hash, get, one, smtpHost } from "./db.js";
 import { prepare, enqueue } from "./queue.js";
 import { lookup, safe, domain } from "./dns.js";
 async function credentialFor(username) {
@@ -222,6 +222,19 @@ export async function dsn(source, address, resolve) {
           recipient,
           resolve,
         );
+        if (feedback)
+          await q(
+            `insert into complaints(id,fingerprint,delivery,channel,category,resolution,reviewed)
+        values($1,$2,$3,'imap','abuse',$4,case when $5 then now() end)
+        on conflict(fingerprint) do update set resolution='authenticated',reviewed=now() where $5`,
+            [
+              random(12),
+              hash("imap:" + delivery.id),
+              delivery.id,
+              trusted ? "authenticated" : "pending",
+              trusted,
+            ],
+          );
         await recordReport(
           delivery.id,
           feedback ? "abuse" : action,
