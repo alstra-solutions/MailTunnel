@@ -59,6 +59,8 @@ Deployment operators can instead set PROVISION_PAUSED_EXIT for one deployment to
 
 For an explicit SPF-only grant on an already verified paused node, append `/spf/SENDER_DOMAIN` to a fresh provisioning operation. Use a lowercase registered sender domain that is also the current envelope domain. The operation repeats the signed proof and checks the host A, PTR and HELO SPF using the same controls as the console. It leaves delivery paused. Readiness additionally requires the authorized IP in the active shared policy and a passing envelope SPF preview for that domain. A failed readiness check after the transaction does not undo the grant. Check DNS and remove the temporary setting after review. Leave automatic DNS publishing disabled for manual DNS management.
 
+An operator with access to the deployed container can stop outgoing delivery through one exit without a console session. Run `node pause.js OPERATION_ID/HOSTNAME,IPV4` inside it with a fresh 32-character lowercase hexadecimal ID. It does the same as Pause in the console, works once for each ID and records a private audit entry in config. SPF authorization, SMTP submission, bounce intake and other exits do not change. Enabling delivery again still needs the console.
+
 ## Native delivery reports
 
 The controller defaults to BOUNCE_MODE=aligned. Each recipient gets a random 192-bit local token under bounce followed by the sender domain. For alice@example.org the return path is b-TOKEN@bounce.example.org. All verified receiving exits can process reports regardless of which node sent the message. BOUNCE_EXITS can restrict the receiver pool to a comma-separated list of verified hostnames. A paused exit can receive reports. Outbound authorization stays separate.
