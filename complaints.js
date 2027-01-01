@@ -112,6 +112,7 @@ export async function abuseMail(source, zone) {
     ]
       .filter(Boolean)
       .join("\n")
+      .slice(0, 1200)
       .replace(/[\x00-\x09\x0b-\x1f\u202a-\u202e\u2066-\u2069]/g, " ")
       .replace(/\S+@\S+|https?:\/\/\S+|[a-f0-9]{32,}/gi, "[redacted]")
       .slice(0, 600);

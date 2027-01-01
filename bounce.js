@@ -197,9 +197,10 @@ export async function receivers(cfg) {
 
 // Verify negotiates STARTTLS and quits without a sender, credentials or DATA.
 export async function checkListener(node, dispatch, options = {}) {
-  const signed =
-    (await dispatch(node, { bounceReady: true }).catch(() => null))?.ready ===
-    true;
+  const response = await dispatch(node, { bounceReady: true }).catch(
+    () => null,
+  );
+  const signed = response?.ready === true;
   if (!signed) return { signed, starttls: "skipped" };
   const transport = nodemailer.createTransport({
     host: node.detail.ip,
@@ -221,7 +222,11 @@ export async function checkListener(node, dispatch, options = {}) {
   });
   try {
     await transport.verify();
-    return { signed, starttls: "verified" };
+    return {
+      signed,
+      starttls: "verified",
+      ...(response.abuse === true ? { abuse: true } : {}),
+    };
   } catch (error) {
     return {
       signed,

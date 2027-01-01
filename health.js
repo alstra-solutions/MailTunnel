@@ -138,6 +138,8 @@ export async function health(sender, node) {
   }
   for (let name of envelopes) records.push(await spfPreview(name, ips));
   for (let { name, detail } of domains) {
+    if (!sender && !node && !envelopes.includes(name))
+      records.push({ ...(await spfPreview(name, ips)), scope: "Sender SPF" });
     await check(
       "Sender",
       "mt._domainkey." + name,

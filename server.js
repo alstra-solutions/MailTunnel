@@ -326,6 +326,9 @@ app.get("/admin/dns", async (req, res) => {
         actual: [
           probe.signed ? "Signed listener ready" : "Listener unavailable",
           probe.starttls,
+          probe.abuse
+            ? "Abuse mailbox supported"
+            : "Abuse mailbox unconfirmed · check receiver version",
         ],
       });
     }

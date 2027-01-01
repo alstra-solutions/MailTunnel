@@ -33,7 +33,7 @@ function Field({ label, value }) {
 }
 export function Records({ records }) {
   const group = (r) =>
-    r.scope === "Sender"
+    r.scope.startsWith("Sender")
       ? "Identity"
       : r.scope === "Exit"
         ? "Exit"
@@ -68,6 +68,7 @@ export function Records({ records }) {
                         .filter((x) => /^10 /.test(x))
                         .map((x) => x.slice(3))
                     : r.scope === "Envelope" ||
+                        r.scope === "Sender SPF" ||
                         r.value.startsWith("Set PUBLIC") ||
                         (r.scope.startsWith("Shared") &&
                           !r.value.startsWith("v=spf1"))
