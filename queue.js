@@ -1,3 +1,4 @@
+import { render, scheduled } from "./templates.js";
 import {
   q,
   one,
@@ -57,29 +58,15 @@ export async function prepare(m, owner, envelope) {
     throw Error();
   let ref = m.reference_id ?? random(12);
   if (!/^[0-9a-f]{24}$/i.test(ref)) throw Error();
-  let due = m.scheduled_at ? new Date(m.scheduled_at) : new Date();
-  if (isNaN(+due)) throw Error();
-  if (m.template_id)
-    m = { ...m, ...(await find("Templates", String(m.template_id))) };
-  function render(s) {
-    if (typeof s === "string")
-      return s.replace(/{{\s*([\w.]+)\s*}}/g, (_, k) =>
-        String(
-          k
-            .split(".")
-            .reduce(
-              (v, i) => (v && Object.hasOwn(v, i) ? v[i] : ""),
-              m.template_data,
-            ) ?? "",
-        )
-          .replaceAll("&", "&amp;")
-          .replaceAll("<", "&lt;")
-          .replaceAll('"', "&quot;"),
-      );
+  let due = scheduled(m.scheduled_at);
+  if (m.template_id) {
+    let template = await find("Templates", String(m.template_id));
+    if (!template) throw Error();
+    m = { ...m, html: template.html, subject: m.subject || template.subject };
   }
-  let subject = render(m.subject),
-    html = render(m.html),
-    text = render(m.plain) ?? (html && parse(html).text);
+  let subject = render(m.subject, m.template_data),
+    html = render(m.html, m.template_data, true),
+    text = render(m.plain, m.template_data) ?? (html && parse(html).text);
   if (!subject || subject.length > 255 || !(html || text)) throw Error();
   let headers = {};
   for (let [key, value] of Object.entries(m.headers || {})) {
@@ -116,10 +103,13 @@ export async function prepare(m, owner, envelope) {
     cc,
     replyTo: addresses(m.reply_to),
     attachments,
-    tracking: m.tracking === true,
+    tracking:
+      (m.tracking ??
+        (await find("Domains", sender.split("@")[1])).interaction_tracking) ===
+      true,
     tags: m.tags,
   };
-  if (Buffer.byteLength(JSON.stringify(body)) > 13e6) throw Error();
+  if (Buffer.byteLength(JSON.stringify(body)) > 24e6) throw Error();
   for (let name of new Set(recipients.map((x) => x.split("@")[1])))
     await mx(name);
   return { ref, sender, owner, body, recipients, due };
@@ -155,6 +145,7 @@ function request(node, path, body, headers) {
     let req = https.request(
       {
         host: node.detail.ip,
+        port: node.port || 443,
         servername: node.name,
         headers: { host: node.name, ...headers },
         path,
@@ -200,7 +191,7 @@ export async function compose(row, dkim) {
     let doc = parse(body.html);
     for (let a of doc.querySelectorAll("a")) {
       let url = a.getAttribute("href");
-      if (/^https?:\/\//i.test(url)) {
+      if (/^https?:\/\//i.test(url) && URL.canParse(url)) {
         links.push(new URL(url).href);
         a.setAttribute(
           "href",
@@ -229,16 +220,21 @@ export async function compose(row, dkim) {
   return { raw: message.toString("base64"), links };
 }
 export async function outcome(id, result, node) {
-  let { state, code, status } = result;
+  let { state, code, status, stage } = result;
   if (!["accepted", "deferred", "failed", "blocked", "unknown"].includes(state))
     state = "unknown";
-  let event = { state, code, status, node, time: new Date() };
+  let event = { state, code, status, stage, node, time: new Date() };
   let row = await one(
     `update deliveries set state=case when $2='deferred' and attempts>=5 then 'expired' else $2 end,
 due=now()+interval '30 minutes'*power(2,attempts-1),events=events||$3::jsonb where id=$1 and state='sending' returning recipient`,
     [id, state, JSON.stringify([event])],
   );
-  if (row && state === "failed" && status === "5.1.1")
+  if (
+    row &&
+    state === "failed" &&
+    status === "5.1.1" &&
+    ["RCPT TO", "DATA"].includes(stage)
+  )
     await suppress(row.recipient, status);
 }
 export async function tick() {
@@ -263,7 +259,10 @@ export async function tick() {
   }
   let sender = row.sender.split("@")[1],
     keys = await find("Domains", sender),
-    nodes = await list("Exit Nodes");
+    nodes = (await list("Exit Nodes")).filter(
+      (n) =>
+        n.detail.paused === false && n.detail.verified && n.detail.authorized,
+    );
   if (!keys || !nodes.length || !(await find("Identities", row.sender)))
     return hold();
   let index =
@@ -292,8 +291,8 @@ export async function tick() {
   let mailbox = (await get("Mailbox"))?.address;
   if (
     !(await one(
-      `update deliveries set state='sending',due=now(),attempts=attempts+1,links=$2 where id=$1 and state in ('queued','deferred') and due<=now() returning id`,
-      [row.id, JSON.stringify(links)],
+      `update deliveries set state='sending',due=now(),attempts=attempts+1,links=$2 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
+      [row.id, JSON.stringify(links), node.name, node.detail.ip],
     ))
   )
     return;

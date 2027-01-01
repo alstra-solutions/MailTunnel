@@ -1,7 +1,10 @@
+import { authorized, shared, sync, configured } from "./managed.js";
+import { permits } from "./applications.js";
 import { publicController } from "./controller.js";
+import { update } from "./updates.js";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
-import crypto from "node:crypto";
+import { senderDomain } from "./resources.js";
 import { parse } from "csv-parse/sync";
 import { stringify } from "csv-stringify/sync";
 import {
@@ -23,9 +26,11 @@ import { auth } from "./auth.js";
 import { startMail } from "./certificates.js";
 import { scan } from "./mail.js";
 import { prepare, enqueue, tick, email, dispatch } from "./queue.js";
-import { health, flatten } from "./health.js";
+import { health, exitRecords, spfPreview } from "./health.js";
 import { domain, safe } from "./dns.js";
+import { hookSchema, notify } from "./hooks.js";
 await init();
+await q(hookSchema);
 const app = express(),
   base = "/api/v2/emails";
 app.disable("x-powered-by");
@@ -90,15 +95,15 @@ app.use(
         "",
     );
     let result = await one(
-      "select name,detail from resources where kind='API Keys' and detail->>'hash'=$1",
+      "select id,name,detail from resources where kind in ('API Keys','Applications') and detail->>'hash'=$1",
       [key],
     );
     if (!result)
       return res
         .status(401)
         .json({ success: false, message: "Unauthorized", data: null });
-    req.owner = key;
-    req.scope = result.detail.domain;
+    req.owner = result.detail.application ? "app:" + result.id : key;
+    req.credential = result.detail;
     next();
   },
 );
@@ -116,7 +121,15 @@ app.post([base, base + "/bulk", base + "/template"], async (req, res) => {
   let bytes = 0;
   for (let item of batch) {
     let job = await prepare({ ...req.body, ...item }, req.owner);
-    if (req.scope && job.sender.split("@")[1] !== req.scope) throw Error();
+    if (
+      !permits(
+        req.credential,
+        req.socket.remoteAddress,
+        job.sender,
+        job.recipients,
+      )
+    )
+      throw Error();
     if ((bytes += JSON.stringify(job.body).length) > 26e6) throw Error();
     jobs.push(job);
   }
@@ -157,7 +170,7 @@ app.get("/admin/data", async (req, res) => {
   let mailbox = await get("Mailbox");
   res.json({
     resources: await q(
-      "select kind,name,detail-'hash'-'private' detail from resources order by name",
+      "select kind,name,detail-'hash'-'private'-'secret'-'smtpHash'-'callback_url' detail from resources order by name",
     ),
     stats: await q(
       "select state,count(*)::int total,count(opened)::int opened,count(clicked)::int clicked from deliveries group by state",
@@ -167,6 +180,9 @@ app.get("/admin/data", async (req, res) => {
       "select * from suppressed order by created desc limit 100",
     ),
     controller: (await get("pair")).public,
+    shared,
+    managedReady: configured(),
+    managedEnabled: !!(await get("managedSPF")),
     mailbox: mailbox?.address,
     host,
     smtpHost,
@@ -199,15 +215,7 @@ app.post("/admin/save", async (req, res) => {
   switch (kind) {
     case "Domains": {
       name = domain(name);
-      if ([host, smtpHost].includes(name) || (await find("Exit Nodes", name)))
-        throw Error();
-      let pair = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
-      detail = {
-        private: pair.privateKey.export({ format: "pem", type: "pkcs8" }),
-        public: pair.publicKey
-          .export({ format: "der", type: "spki" })
-          .toString("base64"),
-      };
+      detail = await senderDomain(name);
       break;
     }
     case "Identities":
@@ -230,7 +238,7 @@ app.post("/admin/save", async (req, res) => {
         (await find("Domains", name))
       )
         throw Error();
-      detail = { ip };
+      detail = { ip, paused: true, verified: false, authorized: false };
       break;
     case "Templates":
       if (!/^\d+$/.test(name)) throw Error();
@@ -258,10 +266,55 @@ app.post("/admin/save", async (req, res) => {
       for (let address of rows) await suppress(address, "Manual");
       return res.json({});
     }
-    case "SPF Flattening":
+    case "SPF Flattening": {
+      let preview = await spfPreview(domain(name), await authorized());
+      return res.json({ secret: preview.value });
+    }
+    case "Manage SPF": {
+      if (req.body.enable === true) {
+        if (!configured()) throw Error();
+        await sync();
+        await put("managedSPF", true);
+      } else await put("managedSPF", false);
+      return res.json({});
+    }
+    case "Verify exit":
+    case "Enable exit":
+    case "Pause exit":
+    case "Authorize SPF":
+    case "Revoke SPF": {
+      let detail = await find("Exit Nodes", name);
+      if (!detail) throw Error();
+      if (kind === "Pause exit") detail.paused = true;
+      else if (kind === "Revoke SPF") {
+        detail.authorized = false;
+        detail.paused = true;
+      } else {
+        let proof = await dispatch({ name, detail }, { probe: true });
+        if (proof.verified !== true || proof.host !== name) throw Error();
+        detail.verified = true;
+        if (kind === "Authorize SPF" || kind === "Enable exit") {
+          if (!(await exitRecords({ name, detail })).every((r) => r.ok))
+            throw Error();
+          if (kind === "Authorize SPF") detail.authorized = true;
+          else {
+            if (!detail.authorized || req.body.confirm !== true) throw Error();
+            detail.paused = false;
+          }
+        }
+      }
+      let changed = await one(
+        "update resources set detail=$2 where kind='Exit Nodes' and name=$1 and detail->>'ip'=$3 returning name",
+        [name, detail, detail.ip],
+      );
+      if (!changed) throw Error();
       return res.json({
-        secret: "v=spf1 " + (await flatten(name)).join(" ") + " -all",
+        secret:
+          kind === "Verify exit"
+            ? "Signature verified. No mail sent."
+            : "Saved",
       });
+    }
     case "Scan":
       await scan(true);
       return res.json({ secret: "Scan complete" });
@@ -271,12 +324,7 @@ app.post("/admin/save", async (req, res) => {
         if (!detail) throw Error();
         await dispatch({ name, detail }, { update: true });
       } else {
-        let url = new URL(env.UPDATE_HOOK);
-        if (
-          url.protocol !== "https:" ||
-          !(await fetch(url, { method: "POST", redirect: "error" })).ok
-        )
-          throw Error();
+        await update(env.UPDATE_HOOK);
       }
       return res.json({ secret: "Deployment requested" });
     }
@@ -312,3 +360,8 @@ async function loop(fn, ms) {
 }
 loop(tick, 2000);
 loop(scan, 300000);
+loop(notify, 1000);
+
+loop(async () => {
+  if (await get("managedSPF")) await sync();
+}, 300000);

@@ -1,33 +1,46 @@
 # MailTunnel
 
-Single-administrator submission service with a PostgreSQL queue, passkeys, a React/shadcn console and separate [stateless exits](https://github.com/alstra-solutions/MailTunnel-Exit). No local delivery worker connects to destination SMTP servers.
+Single-administrator submission service with a PostgreSQL queue, user-verifying passkeys, a React/shadcn console and separate [stateless exits](https://github.com/alstra-solutions/MailTunnel-Exit). The controller never connects directly to recipient SMTP servers.
 
-## Deploy
+## Deployment
 
-Use Docker Compose with the included Dockerfile, or create an EasyPanel Git Compose service on main. Route HTTPS to app port 3000. Publish implicit TLS 465 and 2465 to container 2465. Keep PostgreSQL private. Allow outbound TCP 853 to the two configured encrypted resolvers. Configure these variables privately.
+Use Docker Compose or an EasyPanel Git Compose service on main. Route HTTPS to app port 3000. Publish implicit TLS on 465 and 2465 to container 2465, STARTTLS on 587 and 2525 to 2587. Keep PostgreSQL private. Allow TCP 853 to the encrypted resolvers and outbound HTTPS. Use private environment variables.
 
 - ORIGIN is the canonical HTTPS URL. SMTP_HOST is a DNS-only hostname. PUBLIC_IP is the service IPv4.
-- SMTP_PEM is base64 of a concatenated private key and full certificate chain. Renew and redeploy before expiry.
-- POSTGRES_PASSWORD is random hexadecimal. Protect database volumes, backups and environment configuration with encryption and restricted access. Message content, mailbox passwords, signing keys, attachments and activity are retained in PostgreSQL.
+- SMTP_PEM is base64 of a concatenated private key and full certificate chain for initial startup. To automate renewal set SMTP_ACME=true after accepting the Let's Encrypt subscriber agreement. Route TCP 443 with an exact HostSNI rule for SMTP_HOST in TLS passthrough mode to the implicit TLS listener. Do not terminate TLS at the proxy. This also allows implicit TLS clients with SNI to connect on 443. The service handles tls-alpn-01 challenges, stores the account and certificate in PostgreSQL, checks twice daily and reloads both listeners when issuing or renewing within 30 days of expiry. Monitor /health and certificate expiry. Keep the bootstrap certificate protected.
+- POSTGRES_PASSWORD is random hexadecimal. Encrypt and restrict database volumes, backups and environment configuration. Message content, credentials for external mailboxes, signing keys, attachments and activity are retained centrally.
 - ENROLL_HASH is the lowercase SHA-256 hex digest of a random 32-byte enrollment token represented as hex, hashed without a newline. Keep the original token offline. Register a user-verifying passkey over HTTPS. Only one registration can win the database insert. Sessions expire after eight hours or a restart.
-- UPDATE_HOOK optionally points to an HTTPS webhook scoped to redeploy this Git checkout. No Docker socket is needed. TRUSTED_PROXY optionally identifies one immediate proxy address which must strip spoofed Cloudflare headers and accept only Cloudflare traffic. Leave unset otherwise.
+- UPDATE_HOOK optionally points to an HTTPS POST webhook scoped to redeploy this Git checkout. No Docker socket is needed. TRUSTED_PROXY optionally identifies one immediate proxy address which must strip spoofed Cloudflare headers and accept only Cloudflare traffic. Leave unset otherwise.
 
-Start with docker compose up -d --build. Check /health and register a sender domain, its exact identities and a separate exit. Publish each DNS Health record. Configure an IMAP mailbox supporting plus addressing for DSNs. Optional external SMTP settings verify credentials only. Use a dedicated mailbox with a compatible SPF policy. For Listmonk configure SMTP with implicit TLS on 465, PLAIN or LOGIN, the generated password and matching From address. Maintain consent and unsubscribe handling in the sending application.
+Start with docker compose up -d --build. Register sender domains and exact identities. Configure an IMAP mailbox supporting plus addressing for DSNs. External SMTP settings verify credentials only. For Listmonk select TLS and PLAIN, the generated credential, the exact identity and an accessible implicit TLS port. Maintain consent and unsubscribe handling in the sending application.
 
-## Compatibility and limits
+## Pairing and DNS
 
-| Surface | Coverage |
+Use the public Ed25519 SPKI from Exit Nodes or /.well-known/mailtunnel-controller.pub over authenticated HTTPS. Pin this key on each exit. Add the DNS-only hostname and public IPv4 in Exit Nodes. New and unverified legacy entries cannot deliver. Verify sends a signed challenge probe without email. Authorize SPF checks A, PTR, HELO SPF and the signature while keeping a new exit paused. DNS Health then previews records. Enable only after reviewing the queue. Pause stops new dispatches and preserves the SPF authorization. Revoke SPF also pauses the exit. In-flight transactions may complete.
+
+The envelope domain is the mailbox domain when configured, otherwise each sender domain. Keep one SPF TXT record at each envelope domain. Both options retain existing senders and the terminal qualifier.
+
+- Direct flattening expands positive IP and include terms into a snapshot, with zero DNS lookups when fully expanded. Refresh snapshots after upstream changes. Existing a, mx and exists terms remain dynamic and are explicitly identified.
+- A stable include of _spf followed by the service domain consumes one additional lookup. Publish the shared record before including it. Existing includes remain intact. The preview refuses a new include over ten lookup terms and rejects cycles, conflicting qualifiers, unsupported policies, duplicate SPF records and unsafe rewrites. Review complex mechanisms, void lookups and DNS packet sizes separately.
+- Optional automation requires CF_SPF_ZONE_ID, CF_SPF_TOKEN with DNS edit limited to the service zone, and CF_SPF_WRITE=true. Enable publishing in SPF Flattening. The worker reconciles only the shared TXT record every five minutes. It refuses existing unmarked policies, CNAMEs, duplicates and content over 255 bytes. Never supply a global key. The application never edits envelope domains. A paused but explicitly SPF-authorized exit remains in the record until revoked.
+
+## Compatibility
+
+| Surface | Supported operations |
 |---|---|
-| Maileroo POST /api/v2/emails | X-Api-Key and Bearer, address objects, To/Cc/Bcc, reply_to, subject, plain/html, selected X and List headers, tags, base64 attachments, tracking, reference_id, scheduled_at |
-| /bulk and /template | Atomic bulk up to 500 within size limits, numeric templates, simple escaped dotted variables |
-| GET /scheduled and DELETE /scheduled/{reference_id} | Credential-scoped list, page, per_page, domain and cancellation |
-| SMTP | Implicit TLS authentication, MIME reconstruction, envelope recipients, X-Maileroo-Ref-ID and X-Maileroo-Track |
-| Administration | Resource management, CSV, DNS checks, basic counters and recipient history in console |
+| POST /api/v2/emails | X-Api-Key and Bearer, address objects, To/Cc/Bcc, reply_to, subject, plain/html, selected X and List headers, tags, base64 attachments, tracking, reference_id, scheduled_at |
+| /bulk and /template | Atomic bulk up to 500 within size limits, numeric templates, Handlebars variables, conditions, iteration, comparisons and formatting, ISO and English natural-language dates |
+| /scheduled | Credential-scoped list and cancellation by reference |
+| SMTP | Implicit TLS and mandatory TLS before AUTH, PLAIN and LOGIN, MIME reconstruction, envelope recipients, X-Maileroo-Ref-ID and X-Maileroo-Track |
+| Account /v1 | Separate privileged Bearer keys. Account metadata, summary, timeline, filtered logs, reconstructed MIME, sandboxed preview, custom domains, analytics, tracking settings, DNS scans, scoped SMTP accounts and sending keys, suppression management, HTML templates, applications and webhook CRUD |
+| Webhooks | HTTPS only, direct public A records, HMAC-SHA256 hex x-maileroo-signature, PostgreSQL outbox and five tries. accepted denotes queued, mx_accepted denotes recipient MX responsibility. Consumers should deduplicate by event_id. |
 
-This is partial compatibility. Separate Bearer account keys allow basic v1 domains, statistics summary, logs search and suppression list/add/delete by address. Statistics distinguish accepted from delivered. Account filters, resource IDs and complete schemas are missing. No hosted account API parity, inbound routes, event webhooks, dedicated IP provisioning, natural-language scheduling, full template language or exact Maileroo error and pagination schemas. API credentials are instance-wide. Limits include 100 recipients, 15 MB JSON, 13 MB normalized message, 14 MB SMTP and restricted ASCII addresses. SMTP reconstruction may change MIME and inline IDs. SPF expansion supports explicit IP and include mechanisms ending in -all only. DNS checks use direct records and explicit IP SPF. No implicit A fallback, no plaintext DNS fallback for mail routing. Operational controls such as Docker service discovery and deployment hooks use platform networking.
+Partial compatibility. No inbound routing, visual edit sessions, ZIP/URL import, hosted dedicated-IP ordering, free domains or automatic log resends. Date helpers, filters, limits, pagination, error schemas, application restrictions and scopes differ. Console credentials are instance-wide. Domain credentials still require authorized identities. Application sender domains are deny-by-default. IP filters see the immediate socket peer. Maximum 100 recipients per message, 26 MB JSON, 24 MB normalized content or SMTP, restricted ASCII addresses. SMTP reconstruction may change MIME and inline IDs.
 
-MX acceptance indicates server responsibility, never inbox placement. Tracking is optional and susceptible to proxy activity. A failed 5.1.1 or correlated failed DSN suppresses the recipient. IMAP scans unread reports below 2 MB. No general complaint parsing. Explicit temporary failures back off from 30 minutes with a five-attempt cap. Enhanced 4.7 policy responses stop. Transport ambiguity stops in unknown. A single serial worker limits throughput. Missing DNS or exits can leave work queued. Review the queue before production use. No full RFC conformance or real-provider delivery is claimed.
+MX acceptance does not confirm inbox placement. Tracking is optional and susceptible to proxy activity. Eligible permanent recipient failures and correlated failed DSNs with 5.1.1 suppress the address. IMAP scans unread reports below 2 MB. No general complaint parsing. Explicit temporary failures back off from 30 minutes with a five-attempt cap. Enhanced 4.7 policy responses stop. Ambiguous transport outcomes stop in unknown. A serial worker limits throughput. DNS or exit issues may leave work queued. Mail routing uses encrypted DNS only with no implicit A fallback. Operational controls such as Docker discovery and deployment hooks use platform networking. No full RFC conformance is claimed.
 
 ## Tests
 
-Use Node 24+, npm ci, npm run build and npm test. To run the opt-in integration test use an isolated PostgreSQL database and a local server with no exits, a disposable certificate on SMTP_PORT 2466 and the same ORIGIN and DATABASE_URL as the test process. Set TEST_QUEUE=1 for npm test. It exercises authenticated TLS submission, the v2 payload, scheduled bulk, cancellation, tracking composition and DSN suppression. Public MX lookups occur over encrypted DNS. Test messages must remain isolated. Destroy the disposable database after testing.
+Use Node 24+, npm ci, npm run build and npm test. For integration use only a disposable PostgreSQL database with no exits, a local service with the same ORIGIN and DATABASE_URL as the tests and a disposable certificate. TEST_QUEUE=1 enables API, TLS, STARTTLS, suppression and scope tests. TEST_SMTP_PORT and TEST_STARTTLS_PORT default to 2466 and 2587. Public MX lookups occur. Never connect this fixture to a production exit.
+
+For the additional fixtures clone the exit repo alongside this checkout. Submit a local Listmonk message with SMTP username listmonk first. Set TEST_FIXTURE_PEM to a disposable combined PEM valid for exit.example.org and loopback, SMTP_HOST to exit.example.org and NODE_EXTRA_CA_CERTS to the fixture certificate. TEST_MAIL_PASSWORD enables GreenMail with postmaster@example.org on local ports 13465 and 13993. The tests use a signed HTTPS exit and a controlled STARTTLS sink, mock update hooks, ALPN challenge, event signature and IMAP report replay. Destroy the disposable database after testing.

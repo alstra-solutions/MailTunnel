@@ -1,3 +1,4 @@
+import { permits } from "./applications.js";
 import { SMTPServer } from "smtp-server";
 import { simpleParser } from "mailparser";
 import { ImapFlow } from "imapflow";
@@ -5,6 +6,14 @@ import nodemailer from "nodemailer";
 import { find, hash, get, one, suppress, smtpHost } from "./db.js";
 import { prepare, enqueue } from "./queue.js";
 import { lookup, safe, domain } from "./dns.js";
+async function credentialFor(username) {
+  let row = await one(
+    "select id,detail from resources where kind='Applications' and detail->>'smtp_username'=$1",
+    [username],
+  );
+  if (row) return { ...row.detail, id: row.id, hash: row.detail.smtpHash };
+  return find("SMTP", username);
+}
 export function submission(pem, secure = true) {
   let server = new SMTPServer({
     name: smtpHost,
@@ -21,10 +30,11 @@ export function submission(pem, secure = true) {
     authMethods: ["PLAIN", "LOGIN"],
     onAuth(auth, session, cb) {
       if (!session.secure) return cb(Error("TLS required"));
-      find("SMTP", auth.username)
+      credentialFor(auth.username)
         .then((d) =>
           d?.hash === hash(auth.password)
-            ? cb(null, { user: auth.username })
+            ? ((session.credentialHash = d.hash),
+              cb(null, { user: auth.username }))
             : cb(Error("Invalid credentials")),
         )
         .catch(() => cb(Error("Unavailable")));
@@ -56,13 +66,8 @@ export function submission(pem, secure = true) {
               typeof v === "string"
             )
               headers[k] = v;
-          let credential = await find("SMTP", s.user);
-          if (
-            !credential ||
-            (credential.domain &&
-              credential.domain !==
-                s.envelope.mailFrom.address.split("@")[1].toLowerCase())
-          )
+          let credential = await credentialFor(s.user);
+          if (!credential || credential.hash !== s.credentialHash)
             throw Error();
           let job = await prepare(
             {
@@ -74,7 +79,10 @@ export function submission(pem, secure = true) {
               html: m.html,
               subject: m.subject,
               headers,
-              tracking: headers["x-maileroo-track"] === "yes",
+              tracking:
+                headers["x-maileroo-track"] == null
+                  ? undefined
+                  : headers["x-maileroo-track"] === "yes",
               reference_id: headers["x-maileroo-ref-id"],
               attachments: m.attachments.map((a) => ({
                 content: a.content.toString("base64"),
@@ -83,9 +91,11 @@ export function submission(pem, secure = true) {
                 inline: !!a.cid,
               })),
             },
-            "smtp:" + s.user,
+            credential.application ? "app:" + credential.id : "smtp:" + s.user,
             s.envelope.rcptTo.map((r) => r.address),
           );
+          if (!permits(credential, s.remoteAddress, job.sender, job.recipients))
+            throw Error();
           await enqueue([job]);
           cb(null, "Queued " + job.ref);
         } catch {

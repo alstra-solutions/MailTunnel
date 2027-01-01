@@ -95,7 +95,7 @@ const hints = {
   Domains: "Sender domain",
   Identities: "Verified-domain email",
   "Exit Nodes": "DNS-only hostname",
-  "SPF Flattening": "Domain with strict SPF",
+  "SPF Flattening": "Envelope domain",
   "API Keys": "Key label",
   "Account Keys": "Account API key label",
   SMTP: "SMTP username",
@@ -468,9 +468,11 @@ function App() {
             <div className="panel">
               <h2>Install on a dedicated VPS</h2>
               <p>
-                Set a DNS-only A record and matching provider PTR. Open TCP 80
-                and 443, allow outbound 25 and 853. Replace the example host
-                below.
+                New exits are paused. Verify the signature, authorize SPF, then
+                review DNS Health and queued recipients before enabling
+                delivery. Set a DNS-only A record and matching provider PTR.
+                Open TCP 80 and 443, allow outbound 25 and 853. Replace the
+                example host below.
               </p>
               <pre>
                 {'git clone https://github.com/alstra-solutions/MailTunnel-Exit.git\ncd MailTunnel-Exit\nprintf "%s\\n" "EXIT_HOST=mx.example.org" "CONTROLLER_KEY=' +
@@ -491,14 +493,114 @@ function App() {
               generated secret now.
             </pre>
           )}
+          {page === "SPF Flattening" && (
+            <div className="panel">
+              <h2>Authorize the envelope sender</h2>
+              <p>
+                Verify an exit and authorize its IP for SPF while delivery stays
+                paused. Use the bounce mailbox domain when configured. Otherwise
+                use each sender domain.
+              </p>
+              <p>
+                DNS Health shows direct IPs and a shared include. Publish one
+                policy per domain. Direct snapshots need refreshing whenever
+                providers change.
+              </p>
+              <pre>{data.shared} · TXT</pre>
+              <p>
+                {data.managedEnabled
+                  ? "Automatic publishing enabled every five minutes."
+                  : "Automatic publishing disabled."}{" "}
+                Only the managed shared record can be changed. Sender records
+                stay under your control.
+              </p>
+              <Button
+                disabled={!data.managedReady && !data.managedEnabled}
+                onClick={() =>
+                  confirm(
+                    "Change automatic publishing of the shared SPF record?",
+                  ) &&
+                  save({ kind: "Manage SPF", enable: !data.managedEnabled })
+                }
+              >
+                {data.managedEnabled
+                  ? "Disable publishing"
+                  : "Enable publishing"}
+              </Button>
+              {!data.managedReady && (
+                <p>
+                  Configure a zone-scoped Cloudflare DNS edit token, zone ID and
+                  write permission on the service to opt in.
+                </p>
+              )}
+            </div>
+          )}
           {fields[page] && form(page)}
           {fields[page] &&
             !["Suppressions", "SPF Flattening"].includes(page) && (
               <Table
-                rows={items(page).map((r) => ({ ...r, ip: r.detail.ip }))}
-                columns={page === "Exit Nodes" ? ["name", "ip"] : ["name"]}
+                rows={items(page).map((r) => ({
+                  ...r,
+                  ip: r.detail.ip,
+                  delivery: r.detail.paused === false ? "Enabled" : "Paused",
+                  pairing: r.detail.verified ? "Verified" : "Pending",
+                  spf: r.detail.authorized ? "Authorized" : "Off",
+                }))}
+                columns={
+                  page === "Exit Nodes"
+                    ? ["name", "ip", "pairing", "spf", "delivery"]
+                    : ["name"]
+                }
                 action={(r) => (
                   <>
+                    {page === "Exit Nodes" && (
+                      <div className="flex gap-3">
+                        <button
+                          onClick={() =>
+                            save({ kind: "Verify exit", name: r.name })
+                          }
+                        >
+                          Verify
+                        </button>
+                        {r.detail.verified && (
+                          <button
+                            onClick={() =>
+                              confirm(
+                                "Change SPF authorization for this IP? Revoking also pauses delivery.",
+                              ) &&
+                              save({
+                                kind: r.detail.authorized
+                                  ? "Revoke SPF"
+                                  : "Authorize SPF",
+                                name: r.name,
+                              })
+                            }
+                          >
+                            {r.detail.authorized
+                              ? "Revoke SPF"
+                              : "Authorize SPF"}
+                          </button>
+                        )}
+                        {r.detail.authorized && (
+                          <button
+                            onClick={() =>
+                              r.detail.paused === false
+                                ? save({ kind: "Pause exit", name: r.name })
+                                : confirm(
+                                    "Enable delivery? Eligible queued recipients may receive mail immediately.",
+                                  ) &&
+                                  save({
+                                    kind: "Enable exit",
+                                    name: r.name,
+                                    confirm: true,
+                                  })
+                            }
+                          >
+                            {r.detail.paused === false ? "Pause" : "Enable"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {page === "Exit Nodes" && (
                       <button
                         onClick={() =>

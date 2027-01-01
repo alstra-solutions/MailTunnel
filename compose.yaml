@@ -10,6 +10,9 @@ services:
     environment:
       ORIGIN: ${ORIGIN:?}
       SMTP_HOST: ${SMTP_HOST:?}
+      CF_SPF_WRITE: ${CF_SPF_WRITE:-false}
+      CF_SPF_ZONE_ID: ${CF_SPF_ZONE_ID:-}
+      CF_SPF_TOKEN: ${CF_SPF_TOKEN:-}
       SMTP_ACME: ${SMTP_ACME:-false}
       SMTP_PEM: ${SMTP_PEM:?}
       PUBLIC_IP: ${PUBLIC_IP:?}

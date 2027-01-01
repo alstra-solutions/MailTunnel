@@ -63,14 +63,16 @@ function dot(name, type, host, servername) {
   });
 }
 let cache = new Map();
-export async function lookup(name, type) {
+export async function lookup(name, type, service = false) {
   name = name.toLowerCase();
-  let key = name + " " + type,
+  let key = name + " " + type + (service ? " service" : ""),
     hit = cache.get(key);
   if (hit?.until > Date.now()) return hit.data;
-  let rows = await dot(name, type, "9.9.9.9", "dns.quad9.net").catch((e) => {
+  let quad = ["9.9.9.9", "dns.quad9.net"],
+    cf = ["1.1.1.2", "security.cloudflare-dns.com"];
+  let rows = await dot(name, type, ...(service ? cf : quad)).catch((e) => {
     if (e.message === "NXDOMAIN") throw e;
-    return dot(name, type, "1.1.1.2", "security.cloudflare-dns.com");
+    return dot(name, type, ...(service ? quad : cf));
   });
   let data = rows.map((r) => (type === "TXT" ? r.data.join("") : r.data));
   if (cache.size > 5000) cache.clear();

@@ -1,4 +1,8 @@
+import { applications } from "./applications.js";
+import { logs } from "./logs.js";
 import { q, one, hash, suppress } from "./db.js";
+import { resources } from "./resources.js";
+import { webhooks } from "./hooks.js";
 import { email } from "./queue.js";
 export function account(app) {
   app.use("/v1", async (req, res, next) => {
@@ -30,6 +34,26 @@ count(*) filter(where state='suppressed')::int suppressions from deliveries`);
       data: { aggregate: { ...aggregate, delivered: null }, country_data },
     });
   });
+  app.get("/v1/account", (req, res) =>
+    res.json({ data: { user_id: 1, name: "Administrator" } }),
+  );
+  app.get("/v1/statistics/timeline", async (req, res) => {
+    let rows = await q(
+      "select to_char(created at time zone 'UTC','YYYY-MM-DD') date,count(*) filter(where state='accepted')::int accepted,count(*) filter(where state='bounced')::int bounced,count(opened)::int opens,count(clicked)::int clicks,count(*) filter(where state='suppressed')::int suppressions from deliveries join messages using(ref) group by 1 order by 1 desc limit 365",
+    );
+    res.json({
+      data: rows.map(({ date, ...aggregate }) => ({
+        date,
+        summary: {
+          aggregate: { ...aggregate, delivered: null },
+          country_data: {},
+        },
+      })),
+    });
+  });
+  applications(app);
+  resources(app, listing);
+  webhooks(app, listing);
   function listing(key, sql) {
     return async (req, res) => {
       const page = Math.max(1, Number(req.query.page || 1)),
@@ -56,16 +80,10 @@ count(*) filter(where state='suppressed')::int suppressions from deliveries`);
     "/v1/domains",
     listing(
       "domains",
-      "select name domain_name from resources where kind='Domains' order by name",
+      "select id,name domain_name from resources where kind='Domains' order by name",
     ),
   );
-  app.post(
-    "/v1/logs/search",
-    listing(
-      "items",
-      "select ref reference_id,subject,sender,created,array_agg(recipient) recipients,array_agg(state) states from messages join deliveries using(ref) group by ref,subject,sender,created order by created desc",
-    ),
-  );
+  logs(app);
   app.get(
     "/v1/suppressions",
     listing(
