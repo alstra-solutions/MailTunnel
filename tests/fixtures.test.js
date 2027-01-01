@@ -257,10 +257,10 @@ test(
     await scan(true, control);
     await scan(true, control);
     let result = await one(
-      "select state,jsonb_array_length(events) events,reason from deliveries join suppressed on recipient=email where deliveries.id=$1",
+      "select state,jsonb_array_length(events) events,reason from deliveries left join suppressed on recipient=email where deliveries.id=$1",
       [id],
     );
-    assert.deepEqual(result, { state: "bounced", events: 1, reason: "5.1.1" });
+    assert.deepEqual(result, { state: "accepted", events: 1, reason: null });
   },
 );
 test.after(async () => {
@@ -283,6 +283,7 @@ test(
       [id, row.ref, recipient],
     );
     let mailbox = "postmaster@example.org";
+    const { signed, lookup } = await import("./report-fixture.js");
     async function report(format, fields) {
       let source = [
         "To: postmaster+" + id.slice(0, 24) + "@example.org",
@@ -304,7 +305,7 @@ test(
         "--sep--",
         "",
       ].join("\r\n");
-      await dsn(Buffer.from(source), mailbox);
+      await dsn(await signed(source), mailbox, lookup);
       return (await one("select state from deliveries where id=$1", [id]))
         .state;
     }

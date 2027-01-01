@@ -118,6 +118,46 @@ test(
       ).n,
       2,
     );
+    await q("insert into resources(kind,name) values('Domains','example.org')");
+    process.env.CF_SPF_WRITE = "true";
+    process.env.CF_SPF_ZONE_ID = "a".repeat(32);
+    process.env.CF_SPF_TOKEN = "fixture";
+    const { shared } = await import("../managed.js");
+    let row = {
+      name: shared,
+      type: "TXT",
+      content: "v=spf1 ip4:" + ip + " -all",
+    };
+    let writes = 0;
+    const enable = () =>
+      provision(
+        "c".repeat(32) + "/" + name + "," + ip + "/managed/example.org",
+        sign,
+        dns,
+        async (url, opt) => {
+          if (opt.method !== "GET") writes++;
+          return {
+            ok: true,
+            json: async () => ({ success: true, result: [row] }),
+          };
+        },
+      );
+    await assert.rejects(enable());
+    row.comment = "MailTunnel managed exit SPF";
+    row.content = "v=spf1 -all";
+    await assert.rejects(enable());
+    assert.equal(
+      await one("select v from config where k='managedSPF'"),
+      undefined,
+    );
+    row.content = "v=spf1 ip4:" + ip + " -all";
+    await enable();
+    assert.equal(
+      (await one("select v from config where k='managedSPF'")).v,
+      true,
+    );
+    assert.equal(writes, 0);
+    assert.equal((await find("Exit Nodes", name)).paused, true);
     await q("delete from resources where kind='Exit Nodes'");
     await assert.rejects(provision(grant, sign, dns));
     await assert.rejects(run());

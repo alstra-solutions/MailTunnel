@@ -12,7 +12,12 @@ export const configured = () =>
   !!(env.CF_SPF_ZONE_ID && env.CF_SPF_TOKEN && env.CF_SPF_WRITE === "true");
 const marker = "MailTunnel managed exit SPF";
 let busy = false;
-export async function publish(value, config = env, request = fetch) {
+export async function publish(
+  value,
+  config = env,
+  request = fetch,
+  verifyOnly = false,
+) {
   let { CF_SPF_ZONE_ID: zone, CF_SPF_TOKEN: token, CF_SPF_WRITE: opt } = config;
   if (
     !value ||
@@ -60,6 +65,7 @@ export async function publish(value, config = env, request = fetch) {
       throw Error();
     let row = rows[0];
     if (row && row.content.replace(/"/g, "") === value) return;
+    if (verifyOnly) throw Error("Managed policy mismatch");
     if (value.length > 255) throw Error();
     await cf(row ? "/" + row.id : "", row ? "PATCH" : "POST", {
       type: "TXT",

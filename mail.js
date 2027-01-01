@@ -1,3 +1,4 @@
+import { authenticatedReport, recordReport } from "./report-trust.js";
 import { submissionError } from "./retry.js";
 import { permits } from "./applications.js";
 import { SMTPServer } from "smtp-server";
@@ -155,7 +156,7 @@ export function submission(pem, secure = true) {
   server.on("error", () => console.error("Submission service error"));
   return server;
 }
-export async function dsn(source, address) {
+export async function dsn(source, address, resolve) {
   let message = await simpleParser(source, { keepDeliveryStatus: true });
   let type = message.headers.get("content-type");
   let format = type?.params?.["report-type"];
@@ -209,20 +210,23 @@ export async function dsn(source, address) {
         )
           state = "delivered";
         else continue;
-        let reason =
-          state === "complained" || status === "5.1.1" ? status : null;
-        await one(
-          `with changed as (
-        update deliveries set state=$3,events=events||$4::jsonb where left(id,24)=$1 and recipient=$2
-        and (state in ('accepted','unknown') or (state='delayed' and $3!='delayed') or (state='delivered' and $3='complained')) returning recipient)
-        insert into suppressed(email,reason) select recipient,$5::text from changed where $5::text is not null on conflict do nothing returning email`,
-          [
-            token,
-            recipient,
-            state,
-            JSON.stringify([{ state, status, time: new Date() }]),
-            reason,
-          ],
+        const delivery = await one(
+          "select id from deliveries where left(id,24)=$1 and recipient=$2 and bounce_hash is null and state in ('accepted','delayed','delivered','unknown','bounced','complained')",
+          [token, recipient],
+        );
+        if (!delivery) continue;
+        const trusted = await authenticatedReport(
+          source,
+          message,
+          target.toLowerCase(),
+          recipient,
+          resolve,
+        );
+        await recordReport(
+          delivery.id,
+          feedback ? "abuse" : action,
+          status,
+          trusted,
         );
       }
     }

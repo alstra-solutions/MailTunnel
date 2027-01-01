@@ -765,9 +765,9 @@ function App() {
                   prior mailboxes available for older reports.
                 </p>
                 <p>
-                  Activity labels exit reports unverified_dsn. Review the
-                  evidence before suppressing an address. Reports never enable
-                  automatic retries.
+                  Authenticated permanent 5.1.1 reports suppress the recipient
+                  automatically. Activity labels unsigned or untrusted reports
+                  unverified_dsn for review. Delays never trigger suppression.
                 </p>
               </details>
               <h2>Bounce mailbox</h2>

@@ -1,4 +1,3 @@
-import { review } from "./review.js";
 import {
   config as bounceConfig,
   reports,
@@ -69,13 +68,6 @@ app.use((req, res, next) => {
 });
 app.get("/.well-known/mailtunnel-controller.pub", publicController);
 let receiverCheck;
-let snapshot;
-if (env.READINESS_PUBLIC_KEY)
-  review(env.READINESS_PUBLIC_KEY)
-    .then((value) => (snapshot = value))
-    .catch(() => {
-      snapshot = [];
-    });
 if (env.CHECK_PAUSED_RECEIVERS === "true" && bounceConfig()) {
   receiverCheck = { pending: true };
   (async () => {
@@ -104,7 +96,6 @@ app.get("/health", async (req, res) => {
   res.json({
     ok: true,
     receiverCheck,
-    snapshot,
     smtp: !!smtp?.implicit.listening,
     starttls: !!smtp?.starttls.server.listening,
     certificateExpires: smtp?.expires(),

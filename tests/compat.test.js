@@ -125,8 +125,13 @@ test(
       ),
       mailbox,
     );
-    assert.ok(
+    assert.equal(
       await one("select * from suppressed where email=$1", [rows[0].recipient]),
+      undefined,
+    );
+    assert.equal(
+      (await one("select state from deliveries where id=$1", [id])).state,
+      "accepted",
     );
     let bulk = await (
       await post(

@@ -1,3 +1,4 @@
+import { authenticatedReport, recordReport } from "./report-trust.js";
 import nodemailer from "nodemailer";
 import { domain } from "./dns.js";
 import { env, find, one, hash, random, list, host } from "./db.js";
@@ -26,7 +27,7 @@ export function returnPath(sender, cfg) {
   const address = "b-" + random(24) + "@" + bounceDomain(sender, cfg);
   return { address, digest: hash(address) };
 }
-async function parseReport(source, recipient) {
+async function parseReport(source, recipient, address, get) {
   if (typeof source !== "string" || source.length > 699052) return;
   const raw = Buffer.from(source, "base64");
   if (!raw.length || raw.length > 524288 || raw.toString("base64") !== source)
@@ -74,9 +75,13 @@ async function parseReport(source, recipient) {
       return;
     matches.push({ action, status });
   }
-  if (matches.length === 1) return matches[0];
+  if (matches.length === 1)
+    return {
+      ...matches[0],
+      trusted: await authenticatedReport(raw, mail, address, recipient, get),
+    };
 }
-export async function receive(body, cfg, dispatch) {
+export async function receive(body, cfg, dispatch, get) {
   if (
     !cfg ||
     typeof body.exit !== "string" ||
@@ -111,26 +116,21 @@ export async function receive(body, cfg, dispatch) {
   );
   if (proof?.confirmed !== true) return 503;
   if (body.source === undefined) return 204;
-  const report = await parseReport(body.source, row.recipient);
-  if (!report) return 422;
-  // A recipient can see Return-Path. A correlated DSN is evidence, never
-  // authority to suppress an address, mark delivery or initiate a retry.
-  const receipt = await one(
-    `with added as (
- insert into bounce_reports(delivery,action,status) values($1,$2,$3)
- on conflict do nothing returning delivery),
- logged as (update deliveries set events=events||$4::jsonb where id in(select delivery from added) returning id)
- select exists(select from logged) or exists(select from bounce_reports where delivery=$1 and action=$2 and status=$3) as saved`,
-    [
-      row.id,
-      report.action,
-      report.status,
-      JSON.stringify([
-        { state: "unverified_dsn", ...report, time: new Date() },
-      ]),
-    ],
+  const report = await parseReport(
+    body.source,
+    row.recipient,
+    body.address,
+    get,
   );
-  return receipt?.saved ? 204 : 503;
+  if (!report) return 422;
+  return (await recordReport(
+    row.id,
+    report.action,
+    report.status,
+    report.trusted,
+  ))
+    ? 204
+    : 503;
 }
 export function reports(app, dispatch, cfg = config()) {
   if (!cfg) return;

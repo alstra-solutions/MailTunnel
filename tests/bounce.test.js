@@ -39,7 +39,7 @@ test("aligned by default, shared and legacy modes, parking and wildcard MX check
   assert.ok(good.every((r) => r.ok));
 });
 test(
-  "signed HTTPS exit callback, STARTTLS DSN, duplicates and outage with no automatic suppression",
+  "signed HTTPS exit callback, STARTTLS DSN, duplicates, outage and DKIM-gated suppression",
   { skip: !process.env.TEST_BOUNCE_PEM },
   async (t) => {
     const { init, pool, q, one, get, random, add } = await import("../db.js");
@@ -188,5 +188,55 @@ test(
     assert.equal(row.events.length, 1);
     assert.equal(row.events[0].status, "5.1.1");
     assert.equal((await one("select count(*)::int n from suppressed")).n, 0);
+    const { signed, lookup } = await import("./report-fixture.js");
+    const { receive } = await import("../bounce.js");
+    const check = async (raw) =>
+      receive(
+        {
+          exit: host,
+          nonce: random(),
+          address: path.address,
+          source: raw.toString("base64"),
+        },
+        config({}),
+        async () => ({ confirmed: true }),
+        lookup,
+      );
+    await check(await signed(report, "foreign.example.org"));
+    await check(
+      await signed(report.replace(path.address, "other@example.org")),
+    );
+    const valid = await signed(report);
+    await check(Buffer.from(valid.toString().replace("Failure", "Forged")));
+    assert.equal((await one("select count(*)::int n from suppressed")).n, 0);
+    await check(
+      await signed(
+        report
+          .replace("Action: failed", "Action: delayed")
+          .replace("5.1.1", "4.2.2"),
+      ),
+    );
+    assert.equal(
+      (await one("select state from deliveries where id=$1", [id])).state,
+      "delayed",
+    );
+    assert.equal((await one("select count(*)::int n from suppressed")).n, 0);
+    await check(valid);
+    await check(valid);
+    assert.equal(
+      (
+        await one(
+          "select reason from suppressed where email='user@example.org'",
+        )
+      ).reason,
+      "5.1.1",
+    );
+    const verified = await one(
+      "select state,events from deliveries where id=$1",
+      [id],
+    );
+    assert.equal(verified.state, "bounced");
+    assert.equal(verified.events.length, 3);
+    assert.equal(verified.events.at(-1).authenticated, true);
   },
 );

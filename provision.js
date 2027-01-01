@@ -1,3 +1,5 @@
+import { configured, publish, shared } from "./managed.js";
+import { sharedValue, spfRecord } from "./spf.js";
 import { pairFields, pairingLink } from "./pairing.js";
 import { host, smtpHost, env, pool, find, hash } from "./db.js";
 import { dispatch } from "./queue.js";
@@ -28,11 +30,23 @@ export async function authorizeExit(name, detail, resolve = lookup) {
     throw Error();
   detail.authorized = true;
 }
-export async function provision(value, send = dispatch, resolve = lookup) {
+export async function provision(
+  value,
+  send = dispatch,
+  resolve = lookup,
+  request = fetch,
+) {
   const [id, pair, ...extra] = value.split("/");
+  const manage = extra[0] === "managed";
   const grant =
-    extra.length === 2 && extra[0] === "spf" && domain(extra[1]) === extra[1];
-  const action = grant ? "authorize paused exit SPF" : "verify paused exit";
+    extra.length === 2 &&
+    (extra[0] === "spf" || manage) &&
+    domain(extra[1]) === extra[1];
+  const action = manage
+    ? "enable managed SPF"
+    : grant
+      ? "authorize paused exit SPF"
+      : "verify paused exit";
   if (!/^[a-f0-9]{32}$/.test(id) || (extra.length && !grant)) throw Error();
   const { name, ip } = pairingLink("#pair=" + pair) || {};
   const detail = await newExit(name, ip);
@@ -45,6 +59,10 @@ export async function provision(value, send = dispatch, resolve = lookup) {
     await query("select pg_advisory_xact_lock(917234)");
     if (!(await query("select 1 from config where k='admin'"))) throw Error();
     const audit = await query("select v from config where k=$1", [key]);
+    if (manage) {
+      if (!configured()) throw Error();
+      await query("lock table resources in share row exclusive mode");
+    }
     const row = await query(
       "select detail from resources where kind='Exit Nodes' and name=$1 for update",
       [name],
@@ -61,6 +79,15 @@ export async function provision(value, send = dispatch, resolve = lookup) {
       (!row?.detail.verified || typeof row.detail.authorized !== "boolean")
     )
       throw Error();
+    if (
+      manage &&
+      (!row?.detail.authorized ||
+        !(await query(
+          "select 1 from resources where kind='Domains' and name=$1",
+          [extra[1]],
+        )))
+    )
+      throw Error();
     if (audit) {
       if (audit.v.action !== action || row?.detail.authorized !== grant)
         throw Error();
@@ -73,10 +100,25 @@ export async function provision(value, send = dispatch, resolve = lookup) {
       if (grant) {
         const existing = { ...row.detail };
         await authorizeExit(name, existing, resolve);
-        await query(
-          "update resources set detail=$2 where kind='Exit Nodes' and name=$1",
-          [name, existing],
-        );
+        if (manage) {
+          const { rows } = await client.query(
+            "select detail from resources where kind='Exit Nodes' and detail->>'verified'='true' and detail->>'authorized'='true'",
+          );
+          const expected = sharedValue(rows.map((r) => r.detail.ip));
+          if (
+            !expected ||
+            spfRecord(await resolve(shared, "TXT", true)) !== expected
+          )
+            throw Error();
+          await publish(expected, env, request, true);
+          await query(
+            "insert into config(k,v) values('managedSPF','true') on conflict(k) do update set v=excluded.v",
+          );
+        } else
+          await query(
+            "update resources set detail=$2 where kind='Exit Nodes' and name=$1",
+            [name, existing],
+          );
       } else if (row)
         await query(
           "update resources set detail=detail||'{\"verified\":true}'::jsonb where kind='Exit Nodes' and name=$1",

@@ -1,7 +1,7 @@
 import { config, bounceDomain } from "./bounce.js";
 import { env, find, get, hash, pool } from "./db.js";
 import { spfPreview } from "./health.js";
-import { authorized, shared } from "./managed.js";
+import { authorized, shared, configured } from "./managed.js";
 import { sharedValue } from "./spf.js";
 import { lookup } from "./dns.js";
 import { pairingLink } from "./pairing.js";
@@ -20,8 +20,15 @@ try {
       audit.ip !== ip ||
       detail?.ip !== ip ||
       detail.verified !== true ||
-      detail.authorized !== (action === "spf") ||
+      detail.authorized !== (action === "spf" || action === "managed") ||
       detail.paused !== true
+    )
+      throw Error();
+    if (
+      action === "managed" &&
+      (!configured() ||
+        (await get("managedSPF")) !== true ||
+        audit.action !== "enable managed SPF")
     )
       throw Error();
     if (action === "spf") {

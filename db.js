@@ -31,6 +31,7 @@ create table if not exists deliveries(id text primary key,ref text references me
 alter table deliveries add column if not exists bounce_hash text;
 create unique index if not exists bounce_token on deliveries(bounce_hash) where bounce_hash is not null;
 create table if not exists bounce_reports(delivery text references deliveries(id) on delete cascade,action text,status text,received timestamptz default now(),primary key(delivery,action,status));
+alter table bounce_reports add column if not exists trusted boolean not null default false;
 alter table deliveries add column if not exists country text;
 alter table deliveries add column if not exists next_check timestamptz;
 alter table deliveries add column if not exists waiting_for text;
