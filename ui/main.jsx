@@ -61,6 +61,7 @@ const pages = {
   Overview: Layers,
   Activity,
   Deliverability: ChartColumn,
+  Routing: Radio,
   "Deliverability Tester": Mail,
   Complaints: ShieldOff,
   "Disposable domains": ShieldOff,
@@ -172,6 +173,100 @@ function Login({ registered }) {
     </main>
   );
 }
+function Routing() {
+  const [rows, setRows] = useState([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function loadRoutes() {
+    setRows(await api("/admin/routing"));
+  }
+
+  useEffect(() => {
+    loadRoutes().catch((error) => setError(error.message));
+  }, []);
+
+  async function change(row, action) {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/admin/routing", {
+        provider: row.provider,
+        exit: row.exit,
+        action,
+      });
+      await loadRoutes();
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const providers = new Map();
+  for (const row of rows) {
+    if (!providers.has(row.provider)) providers.set(row.provider, []);
+    providers.get(row.provider).push(row);
+  }
+  return (
+    <>
+      <h2>
+        Receiving providers <a href="/admin/export/routing">Export CSV ↓</a>
+      </h2>
+      {error && <pre role="alert">{error}</pre>}
+      {!providers.size && !error && <p>No receiving providers recorded.</p>}
+      {[...providers].map(([provider, exits]) => (
+        <section className="panel" key={provider}>
+          <h3>{provider}</h3>
+          <details>
+            <summary>Recipient domains ({exits[0].domains.length})</summary>
+            <ul>
+              {exits[0].domains.map(({ domain, hosts }) => (
+                <li key={domain}>
+                  {domain} ·{" "}
+                  {[...new Set(hosts.map(({ host }) => host))].join(", ")}
+                </li>
+              ))}
+            </ul>
+          </details>
+          <Table
+            rows={exits.map((row) => ({
+              ...row,
+              cooldown: row.cooldown && new Date(row.cooldown).toLocaleString(),
+            }))}
+            columns={[
+              "exit",
+              "cooldown",
+              "weight",
+              "mode",
+              "classification",
+              "response",
+            ]}
+            action={(row) => (
+              <>
+                <select
+                  aria-label={"Routing mode for " + row.exit}
+                  value={row.mode}
+                  disabled={busy}
+                  onChange={(event) => change(row, event.target.value)}
+                >
+                  <option value="auto">Automatic</option>
+                  <option value="pin">Pin</option>
+                  <option value="exclude">Exclude</option>
+                </select>
+                {row.cooldown && (
+                  <Button disabled={busy} onClick={() => change(row, "clear")}>
+                    Clear cooldown
+                  </Button>
+                )}
+              </>
+            )}
+          />
+        </section>
+      ))}
+    </>
+  );
+}
 function Table({ rows, columns, action }) {
   return (
     <div className="table">
@@ -191,6 +286,24 @@ function Table({ rows, columns, action }) {
                 <td key={c}>
                   {c === "state" ? (
                     <b className={"tag " + row[c]}>{row[c]}</b>
+                  ) : c === "events" && Array.isArray(row[c]) ? (
+                    <ol>
+                      {row[c].map((event, index) => (
+                        <li key={index}>
+                          {[
+                            event.time,
+                            event.node,
+                            event.provider,
+                            event.reason,
+                            event.classification,
+                            event.response || event.status,
+                            event.state || event.channel,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || JSON.stringify(event)}
+                        </li>
+                      ))}
+                    </ol>
                   ) : typeof row[c] === "object" && row[c] ? (
                     JSON.stringify(row[c])
                   ) : (
@@ -428,6 +541,8 @@ function App() {
                   ["MX accepted", sum("total", "accepted"), Check],
                   ["Opened", sum("opened"), Mail],
                   ["Clicked", sum("clicked"), Activity],
+                  ["Active cooldowns", data.routingStats.cooldowns, Radio],
+                  ["Reroutes", data.routingStats.reroutes, Activity],
                 ].map(([label, value, Icon]) => (
                   <div key={label}>
                     <Icon size={18} />
@@ -515,6 +630,7 @@ function App() {
               />
             </>
           )}
+          {page === "Routing" && <Routing />}
           {page === "DNS Health" && <Records records={dns} />}
           {page === "Deliverability Tester" && <Tester api={api} data={data} />}
           {page === "Disposable domains" && (

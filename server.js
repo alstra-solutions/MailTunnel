@@ -1,3 +1,4 @@
+import { routingRows, routingStats, updateRoute } from "./routing-store.js";
 import * as disposable from "./disposable.js";
 import { probeWindow, windowStatus } from "./maintenance.js";
 import { activate, activationReceipt } from "./activation.js";
@@ -293,6 +294,7 @@ app.get("/admin/data", async (req, res) => {
   ));
   res.json({
     submission,
+    routingStats: await routingStats(),
     disposable: {
       ...disposable.details(),
       ...(await one(
@@ -376,14 +378,29 @@ app.get("/admin/dns", async (req, res) => {
     }
   res.json(await zones(records));
 });
+app.get("/admin/routing", async (req, res) => res.json(await routingRows()));
+app.post("/admin/routing", async (req, res) => {
+  const { provider, exit, action } = req.body;
+  if (
+    typeof provider !== "string" ||
+    typeof exit !== "string" ||
+    !["auto", "pin", "exclude", "clear"].includes(action)
+  )
+    return res.sendStatus(400);
+  if (!(await updateRoute(provider, exit, action))) return res.sendStatus(404);
+  res.json({});
+});
 app.get("/admin/export/:kind", async (req, res) => {
-  let rows = await q(
-    req.params.kind === "complaints"
-      ? reviewSQL
-      : req.params.kind === "suppressed"
-        ? "select * from suppressed"
-        : activity,
-  );
+  let rows =
+    req.params.kind === "routing"
+      ? await routingRows()
+      : await q(
+          req.params.kind === "complaints"
+            ? reviewSQL
+            : req.params.kind === "suppressed"
+              ? "select * from suppressed"
+              : activity,
+        );
   res
     .attachment("export.csv")
     .send(stringify(rows, { header: true, escape_formulas: true }));

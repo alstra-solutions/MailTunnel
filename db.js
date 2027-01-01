@@ -44,6 +44,14 @@ alter table bounce_reports add column if not exists trusted boolean not null def
 alter table deliveries add column if not exists country text;
 alter table deliveries add column if not exists next_check timestamptz;
 alter table deliveries add column if not exists waiting_for text;
+alter table deliveries add column if not exists routing_started timestamptz;
+alter table deliveries add column if not exists reroutes int not null default 0;
+create table if not exists routing_providers(id text primary key, turn bigint not null default -1);
+create table if not exists routing_aliases(alias text primary key, provider text not null references routing_providers(id));
+create index if not exists routing_alias_provider on routing_aliases(provider);
+create table if not exists routing_domains(domain text primary key, provider text not null references routing_providers(id), routes jsonb not null);
+create index if not exists routing_domain_provider on routing_domains(provider);
+create table if not exists routing_exits(provider text references routing_providers(id), exit text, strikes int not null default 0, cooldown timestamptz, classification text, response text, rejected timestamptz, mode text not null default 'auto', primary key(provider,exit));
 create index if not exists ready on deliveries(state,due);
 create table if not exists disposable_rejections(recipient text not null,sender text,channel text not null,created timestamptz default now());
 alter table disposable_rejections add column if not exists submission_exit text;
