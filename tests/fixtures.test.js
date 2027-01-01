@@ -251,7 +251,7 @@ test(
     await scan(true, control);
     await scan(true, control);
     let result = await one(
-      "select state,jsonb_array_length(events) events,reason from deliveries join suppressed on recipient=email where id=$1",
+      "select state,jsonb_array_length(events) events,reason from deliveries join suppressed on recipient=email where deliveries.id=$1",
       [id],
     );
     assert.deepEqual(result, { state: "bounced", events: 1, reason: "5.1.1" });

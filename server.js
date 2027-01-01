@@ -1,7 +1,9 @@
+import { retryPolicy, submissionError } from "./retry.js";
+import { inboundSchema } from "./inbound.js";
 import { authorized, shared, sync, configured } from "./managed.js";
 import { permits } from "./applications.js";
 import { publicController } from "./controller.js";
-import { update } from "./updates.js";
+import { updateManager, controllerConfigured } from "./updates.js";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
 import { senderDomain } from "./resources.js";
@@ -29,8 +31,11 @@ import { prepare, enqueue, tick, email, dispatch } from "./queue.js";
 import { health, exitRecords, spfPreview } from "./health.js";
 import { domain, safe } from "./dns.js";
 import { hookSchema, notify } from "./hooks.js";
+retryPolicy();
 await init();
+const manageUpdate = updateManager({ db: { find, one }, dispatch, env });
 await q(hookSchema);
+await q(inboundSchema);
 const app = express(),
   base = "/api/v2/emails";
 app.disable("x-powered-by");
@@ -170,15 +175,13 @@ app.delete(base + "/scheduled/:ref", async (req, res) => {
     "update deliveries set state='cancelled' from messages m where deliveries.ref=m.ref and m.owner=$1 and m.ref=$2 and state='queued' and due>now() returning recipient",
     [req.owner, req.params.ref],
   );
-  res
-    .status(rows.length ? 200 : 404)
-    .json({
-      success: !!rows.length,
-      message: rows.length
-        ? "Scheduled email deleted"
-        : "Scheduled email not found",
-      data: null,
-    });
+  res.status(rows.length ? 200 : 404).json({
+    success: !!rows.length,
+    message: rows.length
+      ? "Scheduled email deleted"
+      : "Scheduled email not found",
+    data: null,
+  });
 });
 let activity =
   "select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check from deliveries join messages using(ref) order by created desc";
@@ -196,6 +199,7 @@ app.get("/admin/data", async (req, res) => {
       "select * from suppressed order by created desc limit 100",
     ),
     controller: (await get("pair")).public,
+    updateReady: controllerConfigured(env),
     shared,
     managedReady: configured(),
     managedEnabled: !!(await get("managedSPF")),
@@ -335,15 +339,14 @@ app.post("/admin/save", async (req, res) => {
     case "Scan":
       await scan(true);
       return res.json({ secret: "Scan complete" });
+    case "Check updater":
     case "Update": {
-      if (name) {
-        let detail = await find("Exit Nodes", name);
-        if (!detail) throw Error();
-        await dispatch({ name, detail }, { update: true });
-      } else {
-        await update(env.UPDATE_HOOK);
-      }
-      return res.json({ secret: "Deployment requested" });
+      if (kind === "Update" && req.body.confirm !== true) throw Error();
+      if (name !== undefined && (typeof name !== "string" || !name))
+        throw Error();
+      return res.json({
+        secret: await manageUpdate(name, kind === "Check updater"),
+      });
     }
     default:
       throw Error();
@@ -354,13 +357,27 @@ app.post("/admin/save", async (req, res) => {
   res.json({ secret });
 });
 app.use(express.static("dist"));
-app.use((e, req, res, next) =>
-  res.status(e.status === 413 ? 413 : 400).json({
-    success: false,
-    message: "Request rejected. Check credentials, fields, DNS and duplicates.",
-    data: null,
-  }),
-);
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  let status = [409, 413, 422, 429, 503].includes(error.status)
+    ? error.status
+    : submissionError(error).responseCode === 451
+      ? 503
+      : 400;
+  if (status === 503) res.set("Retry-After", "30");
+  if (req.path.startsWith("/v1/"))
+    return res.status(status).json({ error: { message: "Request rejected" } });
+  res
+    .status(status)
+    .json({
+      success: false,
+      message:
+        status === 503
+          ? "Temporarily unable to queue email."
+          : "Request rejected. Check credentials, fields, DNS and duplicates.",
+      data: null,
+    });
+});
 let smtp;
 if (env.SMTP_PEM) {
   smtp = await startMail();

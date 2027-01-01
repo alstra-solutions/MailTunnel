@@ -1,3 +1,5 @@
+import { retryPolicy } from "./retry.js";
+import { enforceLimits } from "./limits.js";
 import { render, scheduled } from "./templates.js";
 import {
   q,
@@ -116,23 +118,66 @@ export async function prepare(m, owner, envelope) {
       true,
     tags: m.tags,
   };
-  if (Buffer.byteLength(JSON.stringify(body)) > 24e6) throw Error();
+  if (Buffer.byteLength(JSON.stringify(body)) > 24e6)
+    throw Object.assign(Error(), { status: 413 });
   for (let name of new Set(recipients.map((x) => x.split("@")[1])))
-    await mx(name);
+    await mx(name).catch((error) => {
+      if (
+        [
+          "NXDOMAIN",
+          "Missing or null MX",
+          "Forbidden address",
+          "Invalid domain",
+        ].includes(error.message)
+      )
+        throw error;
+      throw Object.assign(Error(), { status: 503 });
+    });
   return { ref, sender, owner, body, recipients, due };
 }
 export async function enqueue(batch) {
   let db = await pool.connect();
   try {
     await db.query("begin");
-    for (let { ref, sender, owner, body, recipients, due } of batch) {
-      await db.query("insert into messages values($1,$2,$3,$4,$5)", [
-        ref,
-        owner,
-        sender,
-        body.subject,
-        body,
-      ]);
+    await enforceLimits(db, batch);
+    if (batch.some((j) => j.resentFrom)) {
+      await db.query("select pg_advisory_xact_lock(72084)");
+      let {
+        rows: [{ total }],
+      } = await db.query(
+        "select count(*)::int total from messages where resent_from is not null and created>now()-interval '24 hours'",
+      );
+      if (total >= 1000) throw Object.assign(Error(), { status: 429 });
+      for (let job of batch.filter((j) => j.resentFrom)) {
+        let { rows } = await db.query(
+          "select state from deliveries where ref=$1 for update",
+          [job.resentFrom],
+        );
+        if (!rows.length || rows.some((r) => r.state !== "delivered"))
+          throw Object.assign(Error(), { status: 422 });
+        if (
+          (
+            await db.query("select 1 from messages where resent_from=$1", [
+              job.resentFrom,
+            ])
+          ).rowCount
+        )
+          throw Object.assign(Error(), { status: 409 });
+      }
+    }
+    for (let {
+      ref,
+      sender,
+      owner,
+      body,
+      recipients,
+      due,
+      resentFrom,
+    } of batch) {
+      await db.query(
+        "insert into messages(ref,owner,sender,subject,body,resent_from) values($1,$2,$3,$4,$5,$6)",
+        [ref, owner, sender, body.subject, body, resentFrom],
+      );
       for (let rcpt of recipients)
         await db.query(
           "insert into deliveries(id,ref,recipient,due,state) values($1,$2,$3,$4,case when exists(select from suppressed where email=$3) then 'suppressed' else 'queued' end)",
@@ -157,7 +202,7 @@ function request(node, path, body, headers) {
         headers: { host: node.name, ...headers },
         path,
         method: body ? "POST" : "GET",
-        signal: AbortSignal.timeout(body ? 300000 : 10000),
+        signal: AbortSignal.timeout(body ? 1200000 : 10000),
       },
       (res) => {
         let text = "";
@@ -231,10 +276,19 @@ export async function outcome(id, result, node) {
   if (!["accepted", "deferred", "failed", "blocked", "unknown"].includes(state))
     state = "unknown";
   let event = { state, code, status, stage, node, time: new Date() };
+  const policy = retryPolicy();
   let row = await one(
-    `update deliveries set state=case when $2='deferred' and attempts>=5 then 'expired' else $2 end,
-due=now()+interval '30 minutes'*power(2,attempts-1),events=events||$3::jsonb where id=$1 and state='sending' returning recipient`,
-    [id, state, JSON.stringify([event])],
+    `update deliveries set state=case when $2='deferred' and attempts>=$4 then 'expired' else $2 end,
+due=case when $2='deferred' and attempts<$4 then now()+interval '1 minute'*least($5::float8*power(2,attempts-1),$6::float8) else due end,
+events=events||$3::jsonb where id=$1 and state='sending' returning recipient`,
+    [
+      id,
+      state,
+      JSON.stringify([event]),
+      policy.attempts,
+      policy.floor,
+      policy.ceiling,
+    ],
   );
   if (
     row &&
@@ -246,7 +300,7 @@ due=now()+interval '30 minutes'*power(2,attempts-1),events=events||$3::jsonb whe
 }
 export async function tick({ inspect = health, send = dispatch } = {}) {
   await q(
-    "update deliveries set state='unknown' where state='sending' and due<now()-interval '10 minutes'",
+    "update deliveries set state='unknown' where state='sending' and due<now()-interval '25 minutes'",
   );
   let row = await one(
     `select * from deliveries join messages using(ref) where state in ('queued','deferred') and due<=now() and (next_check is null or next_check<=now()) order by due limit 1`,
@@ -305,6 +359,7 @@ export async function tick({ inspect = health, send = dispatch } = {}) {
     return;
   let result = await send(node, {
     raw,
+    attempt: row.attempts + 1,
     from: mailbox
       ? mailbox.replace("@", "+" + row.id.slice(0, 24) + "@")
       : row.sender,

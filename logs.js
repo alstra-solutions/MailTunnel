@@ -1,5 +1,6 @@
 import { one, q, origin, random } from "./db.js";
-import { compose } from "./queue.js";
+import { mx } from "./dns.js";
+import { compose, enqueue } from "./queue.js";
 export function logs(app) {
   app.post("/v1/logs/search", async (req, res) => {
     let f = req.body?.filters || {},
@@ -13,7 +14,7 @@ export function logs(app) {
       }
     }
     criterion("ref=?", f.reference_id);
-    criterion("ref=?", f.message_id?.replace(/[<>]/g, ""));
+    criterion("ref=?", f.message_id?.replace(/[<>]/g, "").split("@")[0]);
     criterion("sender=?", f.sender);
     criterion("recipient=?", f.recipient);
     criterion("subject=?", f.subject);
@@ -48,6 +49,42 @@ export function logs(app) {
     res.json({
       data: { items, page, total, total_pages: Math.ceil(total / 25) },
     });
+  });
+  app.post("/v1/logs/email/:id/resend", async (req, res) => {
+    let row = await one("select * from messages where ref=$1", [req.params.id]);
+    if (!row) return res.sendStatus(404);
+    let deliveries = await q(
+      "select recipient,state from deliveries where ref=$1",
+      [row.ref],
+    );
+    if (
+      !deliveries.length ||
+      deliveries.some((d) => d.state !== "delivered") ||
+      !(await one(
+        "select 1 from resources where kind='Identities' and name=$1",
+        [row.sender],
+      ))
+    )
+      return res.sendStatus(422);
+    let recipients = deliveries.map((d) => d.recipient);
+    for (let domain of new Set(recipients.map((r) => r.split("@")[1])))
+      await mx(domain);
+    let ref = random(12);
+    await enqueue([
+      {
+        ref,
+        owner: "account:" + req.accountId,
+        body: {
+          ...row.body,
+          messageId: "<" + ref + "@" + row.sender.split("@")[1] + ">",
+        },
+        sender: row.sender,
+        recipients,
+        due: new Date(),
+        resentFrom: row.ref,
+      },
+    ]);
+    res.json({ data: { reference_id: ref } });
   });
   let renders = new Map();
   setInterval(() => {

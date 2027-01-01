@@ -41,7 +41,8 @@ export async function sendEvent(webhook, payload, resolve = hookTarget) {
       },
       (response) => {
         response.destroy();
-        if (response.statusCode >= 200 && response.statusCode < 300) resolve();
+        if (response.statusCode >= 200 && response.statusCode < 300)
+          resolve(response.statusCode);
         else reject(Error());
       },
     );
@@ -121,17 +122,15 @@ export function webhooks(app, listing) {
           "insert into resources(kind,name,detail) values('Webhooks',$1,$2) returning id",
           [random(12), detail],
         );
-    res
-      .status(existing ? 200 : 201)
-      .json({
-        data: {
-          id: row.id,
-          callback_url,
-          domains,
-          event_types,
-          shared_secret: existing ? undefined : detail.secret,
-        },
-      });
+    res.status(existing ? 200 : 201).json({
+      data: {
+        id: row.id,
+        callback_url,
+        domains,
+        event_types,
+        shared_secret: existing ? undefined : detail.secret,
+      },
+    });
   }
   app.post("/v1/webhooks", save);
   app.patch("/v1/webhooks/:id", save);

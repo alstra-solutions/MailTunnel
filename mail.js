@@ -1,3 +1,4 @@
+import { submissionError } from "./retry.js";
 import { permits } from "./applications.js";
 import { SMTPServer } from "smtp-server";
 import { simpleParser } from "mailparser";
@@ -19,6 +20,33 @@ export function submission(pem, secure = true) {
     name: smtpHost,
     secure,
     minVersion: "TLSv1.2",
+    hideDSN: true,
+    hideSMTPUTF8: true,
+    hideREQUIRETLS: true,
+    socketTimeout: 300000,
+    onMailFrom(address, session, cb) {
+      if (
+        address.args?.SMTPUTF8 ||
+        address.args?.REQUIRETLS ||
+        address.args?.RET ||
+        address.args?.ENVID
+      )
+        return cb(
+          Object.assign(Error("5.5.4 Unsupported MAIL parameter"), {
+            responseCode: 555,
+          }),
+        );
+      cb();
+    },
+    onRcptTo(address, session, cb) {
+      if (address.args?.NOTIFY || address.args?.ORCPT)
+        return cb(
+          Object.assign(Error("5.5.4 Unsupported RCPT parameter"), {
+            responseCode: 555,
+          }),
+        );
+      cb();
+    },
     hideENHANCEDSTATUSCODES: false,
     allowInsecureAuth: false,
     key: pem,
@@ -47,7 +75,9 @@ export function submission(pem, secure = true) {
       stream.on("error", () => cb(Error("Invalid stream")));
       stream.on("end", async () => {
         try {
-          if (stream.sizeExceeded || !s.user) throw Error();
+          if (stream.sizeExceeded)
+            throw Object.assign(Error(), { status: 413 });
+          if (!s.user) throw Error();
           let m = await simpleParser(Buffer.concat(chunks), {
             skipHtmlToText: true,
             skipTextToHtml: true,
@@ -66,6 +96,15 @@ export function submission(pem, secure = true) {
               typeof v === "string"
             )
               headers[k] = v;
+          // Mailparser groups List-* fields into structured values. Preserve the
+          // original URI brackets and unfold only legal continuation lines.
+          for (const { key, line } of m.headerLines) {
+            if (!/^list-(unsubscribe(-post)?|help|id)$/.test(key)) continue;
+            headers[key] = line
+              .slice(line.indexOf(":") + 1)
+              .replace(/\r?\n[ \t]+/g, " ")
+              .trim();
+          }
           let credential = await credentialFor(s.user);
           if (!credential || credential.hash !== s.credentialHash)
             throw Error();
@@ -106,10 +145,9 @@ export function submission(pem, secure = true) {
             throw Error();
           await enqueue([job]);
           cb(null, "Queued " + job.ref);
-        } catch {
-          cb(
-            Object.assign(Error("Submission rejected"), { responseCode: 554 }),
-          );
+        } catch (error) {
+          const { responseCode, message } = submissionError(error);
+          cb(Object.assign(Error(message), { responseCode }));
         }
       });
     },

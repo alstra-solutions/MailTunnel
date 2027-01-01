@@ -1,0 +1,28 @@
+export function retryPolicy(env = process.env) {
+  function number(key, fallback, min, max) {
+    const n = Number(env[key] || fallback);
+    if (!Number.isInteger(n) || n < min || n > max)
+      throw Error("Invalid retry setting " + key);
+    return n;
+  }
+  let floor = number("RETRY_MINUTES", 30, 30, 1440);
+  let ceiling = number("RETRY_MAX_MINUTES", 180, floor, 1440);
+  return { floor, ceiling, attempts: number("RETRY_ATTEMPTS", 43, 1, 96) };
+}
+export function retryDelay(attempt, policy = retryPolicy()) {
+  if (attempt >= policy.attempts) return null;
+  return Math.min(policy.ceiling, policy.floor * 2 ** (attempt - 1));
+}
+export function submissionError(error) {
+  if (error.status === 429)
+    return { responseCode: 452, message: "4.5.3 Recipient limit reached" };
+  if (error.status === 413)
+    return { responseCode: 552, message: "5.3.4 Message too large" };
+  if (
+    error.status === 503 ||
+    /^(08|40|53|57)/.test(error.code) ||
+    ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(error.code)
+  )
+    return { responseCode: 451, message: "4.3.0 Temporary processing failure" };
+  return { responseCode: 554, message: "5.6.0 Submission rejected" };
+}

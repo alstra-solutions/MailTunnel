@@ -1,3 +1,5 @@
+import { inbound } from "./inbound.js";
+import { usage } from "./limits.js";
 import { one, q, random, hash, find, host, smtpHost, origin } from "./db.js";
 import { domain } from "./dns.js";
 import { health } from "./health.js";
@@ -48,7 +50,7 @@ export function resources(app, listing) {
     res.json({ data: { ...detail, id: Number(req.params.id) } });
   });
   app.patch("/v1/templates/:id", async (req, res) => {
-    let { name, subject, html } = req.body;
+    let { name = req.body.template_name, subject, html } = req.body;
     if (name !== undefined) label(name);
     if (html !== undefined && typeof html !== "string") throw Error();
     let row = await one(
@@ -87,6 +89,7 @@ export function resources(app, listing) {
     req.sender = row;
     next();
   });
+  inbound(app, base);
   app.get(base, (req, res) =>
     res.json({
       data: {
@@ -106,25 +109,39 @@ export function resources(app, listing) {
   app.post(base + "/scan-dns", async (req, res) =>
     res.json({ data: await health(req.sender.name) }),
   );
-  app.get(base + "/settings", (req, res) =>
+  app.get(base + "/settings", async (req, res) => {
+    let {
+      interaction_tracking = false,
+      hourly_send_limit = null,
+      monthly_send_limit = null,
+    } = req.sender.detail;
     res.json({
       data: {
-        interaction_tracking: req.sender.detail.interaction_tracking ?? false,
+        interaction_tracking,
+        hourly_send_limit,
+        monthly_send_limit,
+        is_disabled: false,
+        custom_hostname_tracking: false,
+        ...(await usage(req.sender.name)),
       },
-    }),
-  );
+    });
+  });
   app.patch(base + "/settings", async (req, res) => {
-    let { interaction_tracking } = req.body;
-    if (
-      typeof interaction_tracking !== "boolean" ||
-      Object.keys(req.body).length !== 1
-    )
+    for (let [k, v] of Object.entries(req.body)) {
+      if (k === "interaction_tracking" && typeof v === "boolean") continue;
+      if (
+        ["hourly_send_limit", "monthly_send_limit"].includes(k) &&
+        (v === null || (Number.isSafeInteger(v) && v >= 1))
+      )
+        continue;
       throw Error();
+    }
+    if (!Object.keys(req.body).length) throw Error();
     await q("update resources set detail=detail||$2::jsonb where id=$1", [
       req.sender.id,
-      { interaction_tracking },
+      req.body,
     ]);
-    res.json({ data: { interaction_tracking } });
+    res.json({ data: req.body });
   });
   app.get(base + "/analytics", async (req, res) =>
     res.json({
@@ -182,15 +199,13 @@ export function resources(app, listing) {
         );
       }
       if (!row) return res.sendStatus(404);
-      res
-        .status(req.params.id ? 200 : 201)
-        .json({
-          data: {
-            id: row.id,
-            [smtp ? "email_address" : "name"]: row.name,
-            [smtp ? "password" : "sending_key"]: secret,
-          },
-        });
+      res.status(req.params.id ? 200 : 201).json({
+        data: {
+          id: row.id,
+          [smtp ? "email_address" : "name"]: row.name,
+          [smtp ? "password" : "sending_key"]: secret,
+        },
+      });
     }
     app.post(route, issue);
     app.post(route + "/:id/" + (smtp ? "reset-password" : "rotate"), issue);

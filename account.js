@@ -1,3 +1,4 @@
+import { editor } from "./editor.js";
 import { applications } from "./applications.js";
 import { logs } from "./logs.js";
 import { q, one, hash, suppress } from "./db.js";
@@ -7,16 +8,28 @@ import { email } from "./queue.js";
 export function account(app) {
   app.use("/v1", async (req, res, next) => {
     const key = req.get("authorization")?.match(/^Bearer (\S+)$/i)?.[1];
-    if (
-      !key ||
-      !(await one(
-        "select 1 from resources where kind='Account Keys' and detail->>'hash'=$1",
+    const account =
+      key &&
+      (await one(
+        "select id from resources where kind='Account Keys' and detail->>'hash'=$1",
         [hash(key)],
-      ))
-    )
+      ));
+    if (!account)
       return res.status(401).json({ error: { message: "Unauthorized" } });
+    req.accountId = account.id;
     next();
   });
+  const unavailable = (req, res) =>
+    res
+      .status(501)
+      .json({
+        error: {
+          message:
+            "Hosted address provisioning is unavailable. Manage owned exits in the console.",
+        },
+      });
+  app.post("/v1/dedicated-ips", unavailable);
+  app.delete("/v1/dedicated-ips/:id", unavailable);
   app.get("/v1/dedicated-ips", async (req, res) => {
     let ip_addresses = await q(
       "select id,name hostname,detail->>'ip' ip_address from resources where kind='Exit Nodes' and detail->>'verified'='true'",
@@ -65,6 +78,7 @@ count(*) filter(where state='suppressed')::int suppressions from deliveries`);
     });
   });
   applications(app);
+  editor(app);
   resources(app, listing);
   webhooks(app, listing);
   function listing(key, sql) {
@@ -101,7 +115,7 @@ count(*) filter(where state='suppressed')::int suppressions from deliveries`);
     "/v1/suppressions",
     listing(
       "suppressions",
-      "select email email_address,reason from suppressed order by created desc",
+      "select id,email email_address,reason from suppressed order by created desc",
     ),
   );
   app.post("/v1/suppressions", async (req, res) => {
@@ -112,10 +126,12 @@ count(*) filter(where state='suppressed')::int suppressions from deliveries`);
     res.status(201).json({ data: null });
   });
   app.delete("/v1/suppressions/:identifier", async (req, res) => {
-    let rows = await q(
-      "delete from suppressed where email=$1 returning email",
-      [email(req.params.identifier)],
-    );
+    let id = req.params.identifier;
+    let rows = /^[0-9]+$/.test(id)
+      ? await q("delete from suppressed where id=$1 returning email", [id])
+      : await q("delete from suppressed where email=$1 returning email", [
+          email(id),
+        ]);
     res.status(rows.length ? 204 : 404).end();
   });
 }

@@ -72,6 +72,27 @@ test(
     let { raw, links } = await compose(rows[0]);
     assert.equal(links.length, 1);
     assert.doesNotMatch(Buffer.from(raw, "base64").toString(), /^bcc:/im);
+    for (const [attempts, expected] of [
+      [1, "deferred"],
+      [43, "expired"],
+    ]) {
+      await q("update deliveries set state='sending',attempts=$2 where id=$1", [
+        rows[1].id,
+        attempts,
+      ]);
+      await outcome(
+        rows[1].id,
+        { state: "deferred", code: 451 },
+        "mx.example.org",
+      );
+      let check = await one(
+        "select state,extract(epoch from (due-now())) seconds from deliveries where id=$1",
+        [rows[1].id],
+      );
+      assert.equal(check.state, expected);
+      if (attempts === 1)
+        assert.ok(check.seconds > 1790 && check.seconds <= 1800);
+    }
     let id = rows[0].id;
     await q("update deliveries set state='sending',attempts=1 where id=$1", [
       id,

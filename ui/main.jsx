@@ -1,3 +1,4 @@
+import { Editor } from "./editor";
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -602,16 +603,33 @@ function App() {
                         )}
                       </div>
                     )}
-                    {page === "Exit Nodes" && (
-                      <button
-                        onClick={() =>
-                          confirm("Deploy exit from GitHub?") &&
-                          save({ kind: "Update", name: r.name })
-                        }
-                      >
-                        Update{" "}
-                      </button>
-                    )}
+                    {page === "Exit Nodes" &&
+                      r.detail.verified &&
+                      r.detail.paused && (
+                        <div className="flex gap-3">
+                          <button
+                            onClick={() =>
+                              save({ kind: "Check updater", name: r.name })
+                            }
+                          >
+                            Check updater
+                          </button>
+                          <button
+                            onClick={() =>
+                              confirm(
+                                "Rebuild this paused exit from GitHub main?",
+                              ) &&
+                              save({
+                                kind: "Update",
+                                name: r.name,
+                                confirm: true,
+                              })
+                            }
+                          >
+                            Update exit
+                          </button>
+                        </div>
+                      )}
                     {remove(r)}
                   </>
                 )}
@@ -646,10 +664,21 @@ function App() {
                 Verify and scan
               </Button>
               <h2>Software updates</h2>
-              <p>Requires a deployment webhook configured by your operator.</p>
+              <p>
+                Controller ·{" "}
+                {data.updateReady
+                  ? "HTTPS deployment hook configured"
+                  : "Configure UPDATE_HOOK in the service environment"}
+                . For exit updates, pause the verified node in Exit Nodes and
+                check its updater first. Updates leave delivery settings
+                unchanged.
+              </p>
               <Button
+                disabled={!data.updateReady}
                 onClick={() =>
-                  confirm("Redeploy from GitHub?") && save({ kind: "Update" })
+                  confirm(
+                    "Redeploy the controller from GitHub main? Existing sessions will close.",
+                  ) && save({ kind: "Update", confirm: true })
                 }
               >
                 Deploy latest main
@@ -661,4 +690,8 @@ function App() {
     </div>
   );
 }
-createRoot(document.getElementById("root")).render(<App />);
+const editToken = location.hash.match(/^#edit=([a-f0-9]{64})$/)?.[1];
+if (editToken) history.replaceState(null, "", location.pathname);
+createRoot(document.getElementById("root")).render(
+  editToken ? <Editor token={editToken} /> : <App />,
+);
