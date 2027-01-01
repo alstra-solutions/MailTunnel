@@ -26,3 +26,32 @@ export function submissionError(error) {
     return { responseCode: 451, message: "4.3.0 Temporary processing failure" };
   return { responseCode: 554, message: "5.6.0 Submission rejected" };
 }
+
+const routingMinutes = [5, 12, 20, 45, 120, 240];
+
+export function routingMaxAge(env = process.env) {
+  const hours = Number(env.ROUTING_MAX_AGE_HOURS || 48);
+  if (!Number.isInteger(hours) || hours < 1 || hours > 336)
+    throw Error("Invalid ROUTING_MAX_AGE_HOURS");
+  return hours * 3600000;
+}
+
+export function routingDelay(attempt, long = false) {
+  return (
+    60000 *
+    (long
+      ? 240
+      : routingMinutes[
+          Math.min(routingMinutes.length - 1, Math.max(0, attempt - 1))
+        ])
+  );
+}
+
+export function routingRetryAt(start, now, attempt, long = false) {
+  if (long) return now + routingDelay(attempt, true);
+  const overflow = Math.max(0, attempt - routingMinutes.length);
+  return Math.max(
+    start + routingDelay(attempt) + 60000 * 240 * overflow,
+    now + 300000,
+  );
+}

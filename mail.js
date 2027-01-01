@@ -215,6 +215,7 @@ export function submission(pem, secure = true) {
           );
           if (!permits(credential, s.remoteAddress, job.sender, job.recipients))
             throw Error();
+          job.routingCustomer = "smtp:" + s.user;
           await enqueue([job]);
           cb(null, "Queued " + job.ref);
         } catch (error) {

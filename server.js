@@ -1,4 +1,6 @@
-import { routingRows, routingStats, updateRoute } from "./routing-store.js";
+import { setExitNetwork } from "./routing-network.js";
+import { relaySettings } from "./routing-relay.js";
+import { pausedCustomers, resumeCustomer, routingRows, routingStats, updateRoute } from "./routing-store.js";
 import * as disposable from "./disposable.js";
 import { probeWindow, windowStatus } from "./maintenance.js";
 import { activate, activationReceipt } from "./activation.js";
@@ -13,7 +15,7 @@ import {
 } from "./bounce.js";
 import { newExit, verifyExit, provision, authorizeExit } from "./provision.js";
 import { emptySPF, sharedValue } from "./spf.js";
-import { retryPolicy, submissionError } from "./retry.js";
+import { retryPolicy, routingMaxAge, submissionError } from "./retry.js";
 import { inboundSchema } from "./inbound.js";
 import { authorized, shared, sync, configured } from "./managed.js";
 import { permits } from "./applications.js";
@@ -53,6 +55,7 @@ import { health, exitRecords, spfPreview } from "./health.js";
 import { domain } from "./dns.js";
 import { hookSchema, notify } from "./hooks.js";
 retryPolicy();
+routingMaxAge();
 await init();
 await disposable.restore();
 
@@ -185,6 +188,7 @@ app.use(
         .json({ success: false, message: "Unauthorized", data: null });
     req.owner = result.detail.application ? "app:" + result.id : key;
     req.credential = result.detail;
+    req.routingCustomer = "api:" + result.id + ":" + result.name;
     next();
   },
 );
@@ -202,6 +206,7 @@ app.post([base, base + "/bulk", base + "/template"], async (req, res) => {
   let bytes = 0;
   for (let item of batch) {
     let job = await prepare({ ...req.body, ...item }, req.owner);
+    job.routingCustomer = req.routingCustomer;
     if (
       !permits(
         req.credential,
@@ -284,6 +289,7 @@ let activity = `select ref,sender,subject,recipient,state,attempts,created,due,o
  union all select null,sender,null,recipient,'disposable_domain',0,created,null,null,null,jsonb_build_array(jsonb_build_object('reason','disposable_domain','channel',channel)),null,null,submission_exit from disposable_rejections order by created desc`;
 app.get("/admin/data", async (req, res) => {
   let mailbox = await get("Mailbox");
+  const relay = await get("RoutingFallback");
   const submission = Object.fromEntries(await Promise.all(
     (await list("Exit Nodes")).filter((node) => node.detail.submission).map(
       async (node) => [node.name, {
@@ -295,6 +301,8 @@ app.get("/admin/data", async (req, res) => {
   res.json({
     submission,
     routingStats: await routingStats(),
+    pausedRoutingCustomers: await pausedCustomers(),
+    routingFallback: relay && { host: relay.host, port: relay.port, tls: relay.tls, user: relay.user },
     disposable: {
       ...disposable.details(),
       ...(await one(
@@ -380,14 +388,40 @@ app.get("/admin/dns", async (req, res) => {
 });
 app.get("/admin/routing", async (req, res) => res.json(await routingRows()));
 app.post("/admin/routing", async (req, res) => {
-  const { provider, exit, action } = req.body;
+  const { provider, exit, action, block } = req.body;
   if (
     typeof provider !== "string" ||
     typeof exit !== "string" ||
-    !["auto", "pin", "exclude", "clear"].includes(action)
+    !["auto", "pin", "exclude", "clear"].includes(action) ||
+    (block != null && (!["domain","provider","global"].includes(block.scope) ||
+      typeof block.value !== "string" || typeof block.target !== "string"))
   )
     return res.sendStatus(400);
-  if (!(await updateRoute(provider, exit, action))) return res.sendStatus(404);
+  if (!(await updateRoute(provider, exit, action, block))) return res.sendStatus(404);
+  res.json({});
+});
+app.post("/admin/routing/resume", async (req, res) => {
+  if (typeof req.body.customer !== "string") return res.sendStatus(400);
+  await resumeCustomer(req.body.customer);
+  res.json({});
+});
+app.post("/admin/routing/network", async (req, res) => {
+  const { exit, network } = req.body;
+  if (typeof exit !== "string" || typeof network !== "string" || network.length > 64)
+    return res.sendStatus(400);
+  if (!(await setExitNetwork(exit, network.trim())).length) return res.sendStatus(404);
+  res.json({});
+});
+app.post("/admin/routing/fallback", async (req, res) => {
+  if (req.body.remove === true) await q("delete from config where k='RoutingFallback'");
+  else {
+    const current = await get("RoutingFallback");
+    const credentials = req.body.user && !req.body.password &&
+      req.body.user === current?.user && req.body.host === current?.host &&
+      Number(req.body.port) === current?.port && req.body.tls === current?.tls
+      ? { password: current.password } : {};
+    await put("RoutingFallback", relaySettings({ ...req.body, ...credentials }));
+  }
   res.json({});
 });
 app.get("/admin/export/:kind", async (req, res) => {

@@ -186,7 +186,7 @@ function Routing() {
     loadRoutes().catch((error) => setError(error.message));
   }, []);
 
-  async function change(row, action) {
+  async function change(row, action, block) {
     setBusy(true);
     setError("");
     try {
@@ -194,6 +194,7 @@ function Routing() {
         provider: row.provider,
         exit: row.exit,
         action,
+        block,
       });
       await loadRoutes();
     } catch (error) {
@@ -238,6 +239,7 @@ function Routing() {
               "exit",
               "cooldown",
               "weight",
+              "network",
               "mode",
               "classification",
               "response",
@@ -254,10 +256,14 @@ function Routing() {
                   <option value="pin">Pin</option>
                   <option value="exclude">Exclude</option>
                 </select>
-                {row.cooldown && (
-                  <Button disabled={busy} onClick={() => change(row, "clear")}>
-                    Clear cooldown
+                {(row.blocks || []).map((block) => (
+                  <Button key={block.target + block.scope + block.value} disabled={busy}
+                    onClick={() => change(row, "clear", block)}>
+                    Clear {block.scope} cooldown {block.scope === "domain" && block.value}
                   </Button>
+                ))}
+                {row.cooldown && !row.blocks?.length && (
+                  <Button disabled={busy} onClick={() => change(row, "clear")}>Clear cooldown</Button>
                 )}
               </>
             )}
@@ -267,6 +273,40 @@ function Routing() {
     </>
   );
 }
+function RoutingSettings({ nodes, relay, save }) {
+  return (
+    <section className="panel">
+      <h2>Fallback relay</h2>
+      <form className="editor" key={JSON.stringify(relay)} onSubmit={(event) => {
+        event.preventDefault();
+        save(Object.fromEntries(new FormData(event.currentTarget)), "routing/fallback");
+      }}>
+        <label>SMTP host <Input name="host" defaultValue={relay?.host} required /></label>
+        <label>SMTP port <Input name="port" type="number" min="1" max="65535" defaultValue={relay?.port ?? 587} required /></label>
+        <label>TLS <select name="tls" defaultValue={relay?.tls ?? "starttls"}>
+          <option value="starttls">Required STARTTLS</option>
+          <option value="implicit">Implicit TLS</option>
+        </select></label>
+        <label>SMTP username <Input name="user" defaultValue={relay?.user} autoComplete="off" /></label>
+        <label>SMTP password <Input name="password" type="password" autoComplete="new-password" /></label>
+        <Button>Save relay</Button>
+        {relay && <Button type="button" onClick={() => save({ remove: true }, "routing/fallback")}>Remove relay</Button>}
+      </form>
+      <h2>Exit networks</h2>
+      {nodes.map(({ name, detail }) => (
+        <form className="editor" key={name} onSubmit={(event) => {
+          event.preventDefault();
+          save({ exit: name, network: new FormData(event.currentTarget).get("network") }, "routing/network");
+        }}>
+          <label>{name} <Input name="network" defaultValue={detail.routingNetwork || ""}
+            placeholder="Automatic ASN or IP range" /></label>
+          <Button>Save network</Button>
+        </form>
+      ))}
+    </section>
+  );
+}
+
 function Table({ rows, columns, action }) {
   return (
     <div className="table">
@@ -293,9 +333,11 @@ function Table({ rows, columns, action }) {
                           {[
                             event.time,
                             event.node,
+                            event.network,
                             event.provider,
                             event.reason,
                             event.classification,
+                            event.customer,
                             event.response || event.status,
                             event.state || event.channel,
                           ]
@@ -535,6 +577,17 @@ function App() {
           {msg && <pre role="status">{msg}</pre>}
           {["Overview", "Deliverability"].includes(page) && (
             <>
+              {!!data.pausedRoutingCustomers?.length && (
+                <section className="panel">
+                  <h2>Needs attention</h2>
+                  {data.pausedRoutingCustomers.map((item) => (
+                    <p key={item.customer}>
+                      {item.customer} · {item.sender} · Sending paused{" "}
+                      <Button onClick={() => save({ customer: item.customer }, "routing/resume")}>Resume sending</Button>
+                    </p>
+                  ))}
+                </section>
+              )}
               <div className="cards">
                 {[
                   ["Recipients", sum("total"), Database],
@@ -957,6 +1010,7 @@ function App() {
                 SMTP on port 465 is optional for credential verification.
                 Current mailbox · {data.mailbox || "unconfigured"}
               </p>
+              <RoutingSettings nodes={items("Exit Nodes")} relay={data.routingFallback} save={save} />
               {form("Mailbox")}
               <Button
                 disabled={!data.mailbox}

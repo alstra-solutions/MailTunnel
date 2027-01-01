@@ -91,7 +91,7 @@ test(
       );
       assert.equal(check.state, expected);
       if (attempts === 1)
-        assert.ok(check.seconds > 1790 && check.seconds <= 1800);
+        assert.ok(check.seconds > 290 && check.seconds <= 300);
     }
     let id = rows[0].id;
     await q("update deliveries set state='sending',attempts=1 where id=$1", [

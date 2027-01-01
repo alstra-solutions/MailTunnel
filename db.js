@@ -52,6 +52,35 @@ create index if not exists routing_alias_provider on routing_aliases(provider);
 create table if not exists routing_domains(domain text primary key, provider text not null references routing_providers(id), routes jsonb not null);
 create index if not exists routing_domain_provider on routing_domains(provider);
 create table if not exists routing_exits(provider text references routing_providers(id), exit text, strikes int not null default 0, cooldown timestamptz, classification text, response text, rejected timestamptz, mode text not null default 'auto', primary key(provider,exit));
+alter table routing_exits add column if not exists rate_until timestamptz;
+alter table messages add column if not exists routing_customer text;
+alter table deliveries add column if not exists pinned_exit text;
+alter table deliveries add column if not exists sending_exit text;
+alter table deliveries add column if not exists sending_ip text;
+alter table deliveries add column if not exists pinned_ip text;
+alter table deliveries add column if not exists routing_waits int not null default 0;
+alter table deliveries add column if not exists pin_reason text;
+alter table deliveries add column if not exists tried_exits text[] not null default '{}';
+alter table deliveries add column if not exists tried_networks text[] not null default '{}';
+alter table deliveries add column if not exists unclear_retry_used boolean not null default false;
+create table if not exists routing_blocks(
+  target text, scope text, value text, strikes int not null, cooldown timestamptz not null,
+  primary key(target,scope,value)
+);
+alter table routing_blocks add column if not exists probe_after timestamptz;
+create table if not exists routing_networks(exit text primary key, ip text not null, network text not null, checked timestamptz not null default now());
+create table if not exists routing_attempts(
+  exit text not null, provider text, domain text not null, customer text, classification text not null,
+  attempted timestamptz not null default now()
+);
+create index if not exists routing_attempt_exit on routing_attempts(exit,attempted);
+create index if not exists routing_attempt_time on routing_attempts(attempted);
+create index if not exists routing_attempt_customer on routing_attempts(customer,attempted);
+create table if not exists routing_customers(
+  customer text primary key, sender text not null, strikes int not null default 0,
+  paused timestamptz
+);
+alter table routing_customers add column if not exists resumed timestamptz;
 create index if not exists ready on deliveries(state,due);
 create table if not exists disposable_rejections(recipient text not null,sender text,channel text not null,created timestamptz default now());
 alter table disposable_rejections add column if not exists submission_exit text;

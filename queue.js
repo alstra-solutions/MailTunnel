@@ -1,28 +1,23 @@
+import { detectedNetwork } from "./routing-network.js";
+import { fallbackName, sendRelay } from "./routing-relay.js";
 import { checkRecipients, blocked, normalize } from "./disposable.js";
 import { holding } from "./maintenance.js";
 import { annotate } from "./complaints.js";
 import { hash } from "./db.js";
 import { config as bounceConfig, returnPath, receivers } from "./bounce.js";
-import { classify, selectRoute } from "./routing.js";
+import { classify, retryTransition, selectRoute } from "./routing.js";
 import {
   providerFor,
   recordRoute,
   routingTransaction,
+  routeStates,
+  reserveProbe,
+  pausedCustomer,
 } from "./routing-store.js";
-import { retryDelay, retryPolicy } from "./retry.js";
+import { retryPolicy, routingMaxAge, routingRetryAt } from "./retry.js";
 import { enforceLimits } from "./limits.js";
 import { render, scheduled } from "./templates.js";
-import {
-  q,
-  one,
-  find,
-  pool,
-  random,
-  origin,
-  list,
-  get,
-  suppress,
-} from "./db.js";
+import { q, one, find, pool, random, origin, list, get } from "./db.js";
 import { mx } from "./dns.js";
 import { health } from "./health.js";
 import { parse } from "node-html-parser";
@@ -170,6 +165,19 @@ export async function enqueue(batch) {
   try {
     await db.query("begin");
     await enforceLimits(db, batch);
+    await db.query("select pg_advisory_xact_lock(72086)");
+    const customers = batch.map(
+      (job) => job.routingCustomer || routingCustomerId(job.owner, job.sender),
+    );
+    if (
+      (
+        await db.query(
+          "select from routing_customers where customer=any($1) and paused is not null",
+          [customers],
+        )
+      ).rowCount
+    )
+      throw Object.assign(Error(), { status: 503 });
     if (batch.some((j) => j.resentFrom)) {
       await db.query("select pg_advisory_xact_lock(72084)");
       let {
@@ -204,10 +212,20 @@ export async function enqueue(batch) {
       due,
       resentFrom,
       submissionExit,
+      routingCustomer,
     } of batch) {
       await db.query(
-        "insert into messages(ref,owner,sender,subject,body,resent_from,submission_exit) values($1,$2,$3,$4,$5,$6,$7)",
-        [ref, owner, sender, body.subject, body, resentFrom, submissionExit],
+        "insert into messages(ref,owner,sender,subject,body,resent_from,submission_exit,routing_customer) values($1,$2,$3,$4,$5,$6,$7,$8)",
+        [
+          ref,
+          owner,
+          sender,
+          body.subject,
+          body,
+          resentFrom,
+          submissionExit,
+          routingCustomer || routingCustomerId(owner, sender),
+        ],
       );
       for (let rcpt of recipients)
         await db.query(
@@ -316,77 +334,137 @@ export async function compose(row, dkim, report) {
     .sendMail(body);
   return { raw: message.toString("base64"), links };
 }
-export async function outcome(id, result, node, route) {
-  let { state, code, status, stage, response } = result;
-  response = typeof response === "string" ? response.slice(0, 4096) : undefined;
-  if (!["accepted", "deferred", "failed", "blocked", "unknown"].includes(state))
-    state = "unknown";
-  const classification = classify({ ...result, state, response });
-  if (
-    ["reputation", "network"].includes(classification) &&
-    (state === "blocked" || state === "deferred") &&
-    ((code >= 400 && code < 500) || classification === "network")
-  )
-    state = "deferred";
-  const event = {
-    state,
-    code,
-    status,
-    stage,
-    response,
-    classification,
-    node,
-    provider: route?.provider,
-    reason: route?.reason,
-    time: new Date(),
-  };
-  const policy = retryPolicy();
-  const row = await routingTransaction(async (db) => {
+const routingCustomerId = (owner, sender) =>
+  owner?.startsWith("smtp:")
+    ? owner
+    : "credential:" + hash(owner || sender).slice(0, 16);
+
+export async function outcome(id, result, node, route = {}) {
+  const { code, status, stage } = result;
+  const response =
+    typeof result.response === "string"
+      ? result.response.replaceAll("\0", "").slice(0, 4096).toWellFormed()
+      : undefined;
+  const classification = classify({ ...result, response });
+  await routingTransaction(async (db) => {
     const {
       rows: [row],
     } = await db.query(
-      `update deliveries set state=case when $2='deferred' and attempts>=$4 then 'expired' else $2 end,
-      due=case when $2='deferred' and attempts<$4 then now()+interval '1 minute'*least($5::float8*power(2,attempts-1),$6::float8) else due end,
-      reroutes=reroutes+case when events->-1->>'node'<>$7 then 1 else 0 end,
-      events=events||$3::jsonb where id=$1 and state='sending' returning recipient`,
+      `select d.*,m.sender,m.owner,m.routing_customer
+      from deliveries d join messages m using(ref) where d.id=$1 and d.state='sending' for update of d`,
+      [id],
+    );
+    if (!row) return;
+    const domain = row.recipient.split("@")[1];
+    const customer =
+      row.routing_customer || routingCustomerId(row.owner, row.sender);
+    if (!row.routing_customer)
+      await db.query(
+        "update messages set routing_customer=$2 where ref=$1 and routing_customer is null",
+        [row.ref, customer],
+      );
+    const change = retryTransition(row, classification, node, route.network);
+    if (route.relay && change.alternate)
+      change.state = code >= 500 ? "failed" : "deferred";
+    if (route.relay && change.state === "deferred") {
+      change.pin = fallbackName;
+      change.pinReason = change.pinReason || "Fallback retry";
+    }
+    const now = Date.now();
+    const start = +(row.routing_started || row.due || now);
+    const expires = start + routingMaxAge();
+    const retryAt =
+      change.alternate && !route.relay
+        ? now
+        : routingRetryAt(start, now, row.attempts, change.long);
+    const state =
+      change.state === "deferred" &&
+      (now >= expires || row.attempts >= retryPolicy().attempts)
+        ? "expired"
+        : change.state;
+    const event = {
+      state,
+      code,
+      status,
+      stage,
+      response: response || result.network,
+      classification,
+      node,
+      network: route.network,
+      provider: route.provider,
+      reason: route.reason,
+      domain,
+      customer,
+      sender: row.sender,
+      time: new Date(now),
+    };
+    const paused = await recordRoute(db, {
+      domain,
+      exit: node,
+      network: route.network,
+      classification,
+      response: response || result.network || status,
+      customer,
+      sender: row.sender,
+      relay: route.relay,
+      ref: row.ref,
+    });
+    await db.query(
+      `update deliveries set state=$2,due=case when $2='deferred' then $3 else due end,
+       routing_started=coalesce(routing_started,$4),pinned_exit=$5,pin_reason=$6,
+       tried_exits=coalesce($7,tried_exits),tried_networks=coalesce($8,tried_networks),
+       unclear_retry_used=unclear_retry_used or $9,events=events||$10::jsonb,
+       reroutes=reroutes+case when events->-1->>'node'<>$11 then 1 else 0 end,
+       waiting_for=case when $12 and $2='deferred' then 'Credential paused' end,
+       next_check=case when $12 and $2='deferred' then now()+interval '5 minutes' end,
+       pinned_ip=$13,sending_exit=null,sending_ip=null where id=$1`,
       [
         id,
         state,
+        new Date(Math.min(expires, retryAt)),
+        new Date(start),
+        change.pin || null,
+        change.pinReason || null,
+        change.tried,
+        change.networks,
+        !!change.unclear,
         JSON.stringify([event]),
-        policy.attempts,
-        policy.floor,
-        policy.ceiling,
         node,
+        paused,
+        change.pin ? row.pinned_ip || route.pinIdentity : null,
       ],
     );
-    if (row && route)
-      await recordRoute(
-        db,
-        row.recipient.split("@")[1],
-        node,
-        classification,
-        response || result.network || status,
+    if (
+      classification === "UNKNOWN_USER" &&
+      state === "failed" &&
+      ["RCPT TO", "DATA", "DATA END"].includes(stage)
+    )
+      await db.query(
+        "insert into suppressed(email,reason) values($1,$2) on conflict do nothing",
+        [row.recipient, status || "Unknown user"],
       );
-    return row;
   });
-  if (
-    row &&
-    state === "failed" &&
-    status === "5.1.1" &&
-    ["RCPT TO", "DATA"].includes(stage)
-  )
-    await suppress(row.recipient, status);
 }
+
 export async function tick({
   inspect = health,
   send = dispatch,
   resolve = mx,
+  network = detectedNetwork,
+  relaySend = sendRelay,
 } = {}) {
   if (holding()) return;
   await q(
-    "update deliveries set state='unknown' where state='sending' and due<now()-interval '25 minutes'",
+    `update deliveries set
+    state=case when sending_exit is null then 'unknown' else 'deferred' end,
+    due=case when sending_exit is null then due else least(now()+interval '4 hours',routing_started+interval '1 millisecond'*$1::float8) end,
+    pinned_exit=sending_exit,pinned_ip=sending_ip,pin_reason=case when sending_exit is not null then 'LOST_AFTER_DATA' end,
+    events=case when sending_exit is null then events else events||jsonb_build_array(jsonb_build_object(
+      'node',sending_exit,'classification','LOST_AFTER_DATA','reason','Controller lost delivery result','time',now())) end,
+    sending_exit=null,sending_ip=null where state='sending' and due<now()-interval '25 minutes'`,
+    [routingMaxAge()],
   );
-  let row = await one(
+  const row = await one(
     `select * from deliveries join messages using(ref) where state in ('queued','deferred') and due<=now() and (next_check is null or next_check<=now()) order by due limit 1`,
   );
   if (!row) return;
@@ -401,21 +479,46 @@ export async function tick({
       "update deliveries set state='suppressed' where id=$1 and state in ('queued','deferred')",
       [row.id],
     );
-  // Move blocked work behind other due recipients without recording an SMTP attempt.
-  async function hold(reason) {
+  const customer =
+    row.routing_customer || routingCustomerId(row.owner, row.sender);
+  const now = Date.now();
+  const start = +(row.routing_started || now);
+  const expires = start + routingMaxAge();
+  if (now >= expires || row.attempts >= retryPolicy().attempts)
+    return q(
+      "update deliveries set state='expired',waiting_for=null,next_check=null where id=$1 and state in ('queued','deferred')",
+      [row.id],
+    );
+
+  async function hold(reason, until) {
+    const paused = reason === "Credential paused";
+    const next = Math.max(
+      routingRetryAt(start, now, (row.routing_waits || 0) + 1),
+      +(until || 0),
+    );
     await q(
-      "update deliveries set next_check=now()+interval '5 minutes',waiting_for=$2 where id=$1 and state in ('queued','deferred')",
-      [row.id, reason],
+      `update deliveries set next_check=$2,waiting_for=$3,routing_waits=routing_waits+case when $4 then 0 else 1 end,
+       routing_started=case when $4 then routing_started else coalesce(routing_started,$5) end
+       where id=$1 and state in ('queued','deferred')`,
+      [
+        row.id,
+        new Date(paused ? now + 300000 : Math.min(expires, next)),
+        reason,
+        paused,
+        new Date(start),
+      ],
     );
   }
-  let sender = row.sender.split("@")[1],
-    keys = await find("Domains", sender),
-    nodes = (await list("Exit Nodes")).filter(
-      (n) =>
-        n.detail.paused === false && n.detail.verified && n.detail.authorized,
-    );
-  if (!keys || !nodes.length || !(await find("Identities", row.sender)))
-    return hold(nodes.length ? "Sender identity" : "Enabled exit");
+  if (await pausedCustomer(customer)) return hold("Credential paused");
+
+  const sender = row.sender.split("@")[1];
+  const keys = await find("Domains", sender);
+  if (!keys || !(await find("Identities", row.sender)))
+    return hold("Sender identity");
+  const nodes = (await list("Exit Nodes")).filter(
+    (n) =>
+      n.detail.paused === false && n.detail.verified && n.detail.authorized,
+  );
   const recipientDomain = row.recipient.split("@")[1];
   let routes;
   try {
@@ -424,35 +527,43 @@ export async function tick({
     return hold("Recipient MX");
   }
   const routing = await providerFor(recipientDomain, routes);
-  const eligible = [];
-  for (const candidate of nodes)
-    if ((await inspect(sender, candidate)).every((record) => record.ok))
-      eligible.push(candidate);
-  if (!eligible.length) return hold("Authentication DNS");
-  const choice = selectRoute(eligible, routing.states, routing.turn);
-  if (!choice.node || row.waiting_for?.startsWith("Provider ")) {
-    const policy = retryPolicy();
-    const horizon = Array.from({ length: policy.attempts - 1 }, (_, i) =>
-      retryDelay(i + 1, policy),
-    ).reduce((sum, delay) => sum + delay, policy.floor);
-    if (
-      row.routing_started &&
-      Date.now() >= +row.routing_started + horizon * 60000
-    )
-      return q(
-        "update deliveries set state='expired',waiting_for=null,next_check=null where id=$1 and state in ('queued','deferred')",
-        [row.id],
-      );
-    if (!choice.node)
-      return q(
-        `update deliveries set routing_started=coalesce(routing_started,now()),state='deferred',
-         next_check=least(coalesce(routing_started,now())+interval '1 minute'*$3::int,
-           greatest(now()+interval '1 minute'*$4::int,coalesce($5::timestamptz,now()))),
-         waiting_for=$2 where id=$1 and state in ('queued','deferred') and due<=now()`,
-        [row.id, choice.waiting, horizon, policy.floor, choice.until],
-      );
-  }
-  const { node, reason } = choice;
+  const checked = await Promise.all(
+    nodes.map(async (node) => ({
+      ...node,
+      network: await network(node),
+      healthy: (await inspect(sender, node)).every((record) => record.ok),
+    })),
+  );
+  const eligible = checked.filter((node) => node.healthy);
+  const states = await routeStates(routing, recipientDomain, eligible);
+  const choice = selectRoute(eligible, states, routing.turn, now, row);
+  const wantsRelay =
+    choice.fallback ||
+    row.pinned_exit === fallbackName ||
+    (!nodes.length && !row.pinned_exit);
+  let relay = wantsRelay ? await get("RoutingFallback") : null;
+  const relayIdentity =
+    relay &&
+    hash(JSON.stringify([relay.host, relay.port, relay.tls, relay.user]));
+  if (
+    row.pinned_exit === fallbackName &&
+    row.pinned_ip &&
+    row.pinned_ip !== relayIdentity
+  )
+    relay = null;
+  if (!choice.node && !relay)
+    return hold(
+      wantsRelay
+        ? "No untried network"
+        : !row.pinned_exit && !eligible.length
+          ? "Authentication DNS"
+          : choice.waiting,
+      choice.until,
+    );
+  const node = relay
+    ? { name: fallbackName, detail: {}, network: null }
+    : choice.node;
+  const reason = relay ? "Fallback relay" : choice.reason;
   const report = { token: random(24) };
   let mailbox = (await get("Mailbox"))?.address;
   const cfg = bounceConfig();
@@ -481,9 +592,21 @@ export async function tick({
     report,
   );
   if (blocked(row.recipient)) return;
-  if (
-    !(await one(
-      `update deliveries set state='sending',routing_started=coalesce(routing_started,now()),next_check=null,waiting_for=null,due=now(),attempts=attempts+1,links=$2,bounce_hash=$5,complaint_hash=$6 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'verified'='true' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
+  const claimed = await routingTransaction(async (db) => {
+    const { rowCount } = await db.query(
+      `update deliveries set state='sending',sending_exit=$3,sending_ip=$12,routing_started=coalesce(routing_started,now()),
+       next_check=null,waiting_for=null,due=now(),routing_waits=0,attempts=attempts+1,links=$2,bounce_hash=$5,complaint_hash=$6
+       where id=$1 and state in ('queued','deferred') and due<=now() and
+       ($7 or exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4
+        and detail->>'paused'='false' and detail->>'verified'='true' and detail->>'authorized'='true'))
+       and ($7 or (
+         not exists(select from routing_exits where provider=$9 and exit=$3 and
+           (mode='exclude' or cooldown>now() or rate_until>now()))
+         and not exists(select from routing_blocks where target in ('exit:'||$3,'network:'||$10)
+           and greatest(cooldown,probe_after)>now() and
+           (scope='global' or (scope='provider' and value=$9) or (scope='domain' and value=$11)))))
+       and not exists(select from routing_customers where customer=$8 and paused is not null)
+       and not exists(select 1 from suppressed where email=recipient) returning id`,
       [
         row.id,
         JSON.stringify(links),
@@ -491,11 +614,23 @@ export async function tick({
         node.detail.ip,
         path?.digest || null,
         hash(report.token),
+        !!relay,
+        customer,
+        routing.provider,
+        node.network,
+        recipientDomain,
+        relay ? relayIdentity : node.detail.ip,
       ],
-    ))
-  )
-    return;
-  let result = await send(node, {
+    );
+    if (rowCount && !relay)
+      await reserveProbe(db, node, recipientDomain, routing.provider);
+    return rowCount;
+  });
+  if (!claimed) return;
+  const deliver = relay
+    ? (job) => relaySend(relay, job)
+    : (job) => send(node, job);
+  let result = await deliver({
     raw,
     attempt: row.attempts + 1,
     from: path
@@ -508,5 +643,8 @@ export async function tick({
   await outcome(row.id, result, node.name, {
     provider: routing.provider,
     reason,
+    network: node.network,
+    relay: !!relay,
+    pinIdentity: relay ? relayIdentity : node.detail.ip,
   });
 }
