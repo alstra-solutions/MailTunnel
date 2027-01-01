@@ -8,6 +8,7 @@ services:
       - "587:2587"
       - "2525:2587"
     environment:
+      PROVISION_PAUSED_EXIT: ${PROVISION_PAUSED_EXIT:-}
       ORIGIN: ${ORIGIN:?}
       RETRY_MINUTES: ${RETRY_MINUTES:-30}
       RETRY_MAX_MINUTES: ${RETRY_MAX_MINUTES:-180}
@@ -24,6 +25,11 @@ services:
       ENROLL_HASH: ${ENROLL_HASH:?}
       UPDATE_HOOK: ${UPDATE_HOOK:-}
       TRUSTED_PROXY: ${TRUSTED_PROXY:-}
+    healthcheck:
+      test: ["CMD","node","readiness.js"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     depends_on:
       db:
         condition: service_healthy

@@ -1,3 +1,4 @@
+import { pairFields, pairingLink } from "../pairing.js";
 import { Editor } from "./editor";
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -44,6 +45,10 @@ async function api(url, body) {
       : {},
   );
   if (r.status === 401) location.reload();
+  if (r.status === 422 && body?.kind === "Verify exit") {
+    const result = await r.json();
+    if (result.pairingError) throw Error(result.pairingError);
+  }
   if (!r.ok)
     throw Error(
       "Check your credentials, DNS and input. Duplicate entries are rejected.",
@@ -200,7 +205,12 @@ function Table({ rows, columns, action }) {
 function App() {
   let [status, S] = useState(),
     [data, D] = useState(),
-    [page, P] = useState("Overview"),
+    [review, reviewSet] = useState(() =>
+      location.hash.startsWith("#pair=")
+        ? pairingLink(location.hash) || false
+        : null,
+    ),
+    [page, P] = useState(review !== null ? "Exit Nodes" : "Overview"),
     [msg, M] = useState(""),
     [dns, N] = useState([]),
     [menu, B] = useState(false);
@@ -242,6 +252,12 @@ function App() {
   let { resources, activity, stats, suppressed, controller, host, smtpHost } =
     data;
   let items = (kind) => resources.filter((x) => x.kind === kind);
+  const existing =
+    review && items("Exit Nodes").find((r) => r.name === review.name);
+  function dismissReview() {
+    reviewSet(null);
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   let sum = (col, state) =>
     stats
       .filter((x) => !state || x.state === state)
@@ -260,29 +276,65 @@ function App() {
   function form(kind) {
     return (
       <form
-        key={kind}
+        key={kind + (review?.name || "")}
         className="editor"
         onSubmit={async (e) => {
           e.preventDefault();
           let f = e.target;
-          if (await save({ kind, ...Object.fromEntries(new FormData(f)) }))
-            f.reset();
+          const values = Object.fromEntries(new FormData(f));
+          if (kind === "Exit Nodes") {
+            const entry = pairFields(values.name.trim(), values.ip.trim());
+            if (
+              !entry ||
+              [host, smtpHost].includes(entry.name) ||
+              items("Domains").some((r) => r.name === entry.name)
+            )
+              return M(
+                "Use a dedicated DNS hostname and a public IPv4 address.",
+              );
+            if (items(kind).some((r) => r.name === entry.name))
+              return M(
+                "This hostname already exists. Check its address in the table below.",
+              );
+            if (
+              !confirm(
+                "Add " +
+                  entry.name +
+                  " at " +
+                  entry.ip +
+                  " as a paused exit? Only add servers you control.",
+              )
+            )
+              return;
+            if (await save({ kind, ...entry })) {
+              dismissReview();
+              f.reset();
+              M(
+                "Paused exit added. Choose Verify in its row to check the signature. No mail sent.",
+              );
+            }
+          } else if (await save({ kind, ...values })) f.reset();
         }}
       >
         {fields[kind].map((k) => (
           <label key={k}>
             {k === "name"
               ? hints[kind]
-              : k === "csv"
-                ? "Email addresses or CSV with email first"
-                : k
-                    .replace("smtp", "Optional SMTP ")
-                    .replace("imap", "IMAP host")}
+              : k === "ip"
+                ? "Public IPv4 address"
+                : k === "csv"
+                  ? "Email addresses or CSV with email first"
+                  : k
+                      .replace("smtp", "Optional SMTP ")
+                      .replace("imap", "IMAP host")}
             {["csv", "html"].includes(k) ? (
               <textarea required name={k} />
             ) : (
               <Input
                 name={k}
+                defaultValue={
+                  kind === "Exit Nodes" && review ? review[k] : undefined
+                }
                 type={/password/i.test(k) ? "password" : "text"}
                 required={!k.startsWith("smtp")}
               />
@@ -468,19 +520,47 @@ function App() {
           )}
           {page === "Exit Nodes" && (
             <div className="panel">
-              <h2>Install on a dedicated VPS</h2>
+              <h2>Pair an installed exit</h2>
               <p>
-                New exits are paused. Verify the signature, authorize SPF, then
-                review DNS Health and queued recipients before enabling
-                delivery. Set a DNS-only A record and matching provider PTR.
-                Open TCP 80 and 443, allow outbound 25 and 853. Replace the
-                example host below.
+                Check the hostname and public IPv4 against your VPS. Add creates
+                a paused entry. Choose Verify in its row to test the controller
+                signature over HTTPS. No exit key is required. Leave SPF and
+                delivery off while reviewing.
               </p>
-              <pre>
-                {'git clone https://github.com/alstra-solutions/MailTunnel-Exit.git\ncd MailTunnel-Exit\nprintf "%s\\n" "EXIT_HOST=mx.example.org" "CONTROLLER_KEY=' +
-                  controller +
-                  '" > .env\ndocker compose up -d --build'}
-              </pre>
+              {review !== null && (
+                <div role="status">
+                  <strong>
+                    {!review
+                      ? "Invalid pairing link. Enter the details manually."
+                      : existing
+                        ? existing.detail.ip === review.ip
+                          ? "Already added. Check the matching row below."
+                          : "Address mismatch. Check your VPS before proceeding."
+                        : "Review the prefilled details before adding this server."}
+                  </strong>
+                  {review && (
+                    <p>
+                      {review.name} · {review.ip}
+                    </p>
+                  )}
+                  <button onClick={dismissReview}>Dismiss link</button>
+                </div>
+              )}
+              <details>
+                <summary>Install a new exit on a dedicated VPS</summary>
+                <p>
+                  New exits are paused. Verify the signature, authorize SPF,
+                  then review DNS Health and queued recipients before enabling
+                  delivery. Set a DNS-only A record and matching provider PTR.
+                  Open TCP 80 and 443, allow outbound 25 and 853. Replace the
+                  example host below.
+                </p>
+                <pre>
+                  {'git clone https://github.com/alstra-solutions/MailTunnel-Exit.git\ncd MailTunnel-Exit\nprintf "%s\\n" "EXIT_HOST=mx.example.org" "CONTROLLER_KEY=' +
+                    controller +
+                    '" > .env\ndocker compose up -d --build'}
+                </pre>
+              </details>
             </div>
           )}
           {page === "SMTP" && (
@@ -537,7 +617,7 @@ function App() {
               )}
             </div>
           )}
-          {fields[page] && form(page)}
+          {fields[page] && !(page === "Exit Nodes" && existing) && form(page)}
           {fields[page] &&
             !["Suppressions", "SPF Flattening"].includes(page) && (
               <Table

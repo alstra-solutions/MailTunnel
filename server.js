@@ -1,3 +1,4 @@
+import { newExit, verifyExit, provision } from "./provision.js";
 import { retryPolicy, submissionError } from "./retry.js";
 import { inboundSchema } from "./inbound.js";
 import { authorized, shared, sync, configured } from "./managed.js";
@@ -29,13 +30,21 @@ import { startMail } from "./certificates.js";
 import { scan } from "./mail.js";
 import { prepare, enqueue, tick, email, dispatch } from "./queue.js";
 import { health, exitRecords, spfPreview } from "./health.js";
-import { domain, safe } from "./dns.js";
+import { domain } from "./dns.js";
 import { hookSchema, notify } from "./hooks.js";
 retryPolicy();
 await init();
 const manageUpdate = updateManager({ db: { find, one }, dispatch, env });
 await q(hookSchema);
 await q(inboundSchema);
+if (env.PROVISION_PAUSED_EXIT) {
+  try {
+    const result = await provision(env.PROVISION_PAUSED_EXIT);
+    console.info("Paused exit provisioning " + result);
+  } catch {
+    console.error("Paused exit provisioning refused");
+  }
+}
 const app = express(),
   base = "/api/v2/emails";
 app.disable("x-powered-by");
@@ -250,15 +259,7 @@ app.post("/admin/save", async (req, res) => {
       break;
     case "Exit Nodes":
       name = domain(name);
-      if (
-        !safe(ip) ||
-        ip.includes(":") ||
-        [host, smtpHost].includes(name) ||
-        ip === env.PUBLIC_IP ||
-        (await find("Domains", name))
-      )
-        throw Error();
-      detail = { ip, paused: true, verified: false, authorized: false };
+      detail = await newExit(name, ip);
       break;
     case "Templates":
       if (!/^\d+$/.test(name)) throw Error();
@@ -311,8 +312,14 @@ app.post("/admin/save", async (req, res) => {
         detail.authorized = false;
         detail.paused = true;
       } else {
-        let proof = await dispatch({ name, detail }, { probe: true });
-        if (proof.verified !== true || proof.host !== name) throw Error();
+        try {
+          await verifyExit(name, detail);
+        } catch {
+          return res.status(422).json({
+            pairingError:
+              "Verification failed. Check the hostname, public IPv4, HTTPS certificate and controller public key on the exit.",
+          });
+        }
         detail.verified = true;
         if (kind === "Authorize SPF" || kind === "Enable exit") {
           if (!(await exitRecords({ name, detail })).every((r) => r.ok))
@@ -367,16 +374,14 @@ app.use((error, req, res, next) => {
   if (status === 503) res.set("Retry-After", "30");
   if (req.path.startsWith("/v1/"))
     return res.status(status).json({ error: { message: "Request rejected" } });
-  res
-    .status(status)
-    .json({
-      success: false,
-      message:
-        status === 503
-          ? "Temporarily unable to queue email."
-          : "Request rejected. Check credentials, fields, DNS and duplicates.",
-      data: null,
-    });
+  res.status(status).json({
+    success: false,
+    message:
+      status === 503
+        ? "Temporarily unable to queue email."
+        : "Request rejected. Check credentials, fields, DNS and duplicates.",
+    data: null,
+  });
 });
 let smtp;
 if (env.SMTP_PEM) {
