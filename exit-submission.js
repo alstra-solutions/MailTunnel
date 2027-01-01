@@ -244,7 +244,7 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
         const stream = Readable.from([Buffer.from(body.source, "base64")]);
         const result = await callback(
           (cb) => smtp.onData(stream, session, cb),
-          554,
+          451,
         );
         return result.code === 250
           ? { code: 250, message: result.value }

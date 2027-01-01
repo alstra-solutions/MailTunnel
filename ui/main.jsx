@@ -778,6 +778,10 @@ function App() {
                 port and encryption mode. Keep certificate verification enabled
                 and use the same SMTP username and password on any listed host.
               </p>
+              <p>
+                Add every From address under Identities, even when its domain is
+                already added. Activity shows refused messages with the reason.
+              </p>
             </div>
           )}
           {page === "API Keys" && (

@@ -1,6 +1,7 @@
 import { detectedNetwork } from "./routing-network.js";
 import { fallbackName, sendRelay } from "./routing-relay.js";
 import { checkRecipients, blocked, normalize } from "./disposable.js";
+import { Refusal } from "./refusal.js";
 import { holding } from "./maintenance.js";
 import { annotate } from "./complaints.js";
 import { hash } from "./db.js";
@@ -32,25 +33,44 @@ export function email(s) {
     s.startsWith(".") ||
     s.includes(".@")
   )
-    throw Error();
+    throw new Refusal(553, "5.1.3 Invalid email address: " + s);
   const [local, host] = s.split("@");
-  return local.toLowerCase() + "@" + normalize(host);
+  try {
+    return local.toLowerCase() + "@" + normalize(host);
+  } catch {
+    throw new Refusal(553, "5.1.3 Invalid domain in email address: " + s);
+  }
 }
-const addresses = (a) =>
-  [a || []].flat().map((x) => ({
-    address: email(x.address),
-    name: String(x.display_name || x.name || ""),
-  }));
+const malformed = (reason) => new Refusal(554, "5.6.0 " + reason);
+const addresses = (a, field) =>
+  [a || []].flat().map((x) => {
+    try {
+      return {
+        address: email(x.address),
+        name: String(x.display_name || x.name || ""),
+      };
+    } catch {
+      throw malformed(
+        field + " contains an invalid address: " + (x?.address || "(empty)"),
+      );
+    }
+  });
 export async function prepare(m, owner, envelope, submissionExit) {
   let sender = email(m.from.address),
-    to = addresses(m.to),
-    cc = addresses(m.cc),
-    bcc = addresses(m.bcc);
-  if (
-    !(await find("Identities", sender)) ||
-    !(await find("Domains", sender.split("@")[1]))
-  )
-    throw Error();
+    to = addresses(m.to, "To"),
+    cc = addresses(m.cc, "Cc"),
+    bcc = addresses(m.bcc, "Bcc");
+  const senderHost = sender.split("@")[1];
+  if (!(await find("Domains", senderHost)))
+    throw new Refusal(
+      550,
+      `5.7.1 Sender domain ${senderHost} is not added in MailTunnel. Add it under Domains or change the From address`,
+    );
+  if (!(await find("Identities", sender)))
+    throw new Refusal(
+      550,
+      `5.7.1 Sender address ${sender} is not a MailTunnel identity. Its domain is added, but each From address must also be added under Identities`,
+    );
   let recipients = [
     ...new Set(
       envelope
@@ -58,12 +78,13 @@ export async function prepare(m, owner, envelope, submissionExit) {
         : [...to, ...cc, ...bcc].map((x) => x.address),
     ),
   ];
-  if (
-    !recipients.length ||
-    recipients.length > 100 ||
-    (!envelope && !to.length)
-  )
-    throw Error();
+  if (!recipients.length || (!envelope && !to.length))
+    throw new Refusal(554, "5.5.1 Message has no recipient");
+  if (recipients.length > 100)
+    throw new Refusal(
+      550,
+      `5.5.3 Message has ${recipients.length} recipients. The limit is 100`,
+    );
   await checkRecipients(
     envelope ||
       [m.to, m.cc, m.bcc]
@@ -75,7 +96,7 @@ export async function prepare(m, owner, envelope, submissionExit) {
     submissionExit,
   );
   let ref = m.reference_id ?? random(12);
-  if (!/^[0-9a-f]{24}$/i.test(ref)) throw Error();
+  if (!/^[0-9a-f]{24}$/i.test(ref)) throw malformed("Invalid reference ID");
   let due = scheduled(m.scheduled_at);
   if (m.template_id) {
     let template = await find("Templates", String(m.template_id));
@@ -85,7 +106,10 @@ export async function prepare(m, owner, envelope, submissionExit) {
   let subject = render(m.subject, m.template_data),
     html = render(m.html, m.template_data, true),
     text = render(m.plain, m.template_data) ?? (html && parse(html).text);
-  if (!subject || subject.length > 255 || !(html || text)) throw Error();
+  if (!subject) throw malformed("Message has no subject");
+  if (subject.length > 255)
+    throw malformed("Subject is longer than 255 characters");
+  if (!(html || text)) throw malformed("Message has no text or HTML body");
   let headers = {};
   for (let [key, value] of Object.entries(m.headers || {})) {
     if (
@@ -94,7 +118,7 @@ export async function prepare(m, owner, envelope, submissionExit) {
       typeof value !== "string" ||
       /[\r\n]/.test(value)
     )
-      throw Error();
+      throw malformed("Header is not allowed or is invalid: " + key);
     headers[key] = value;
   }
   let attachments = (m.attachments || []).map((a) => {
@@ -109,7 +133,7 @@ export async function prepare(m, owner, envelope, submissionExit) {
         (typeof a.content_id !== "string" || /[\r\n]/.test(a.content_id))) ||
       !/^[\w+/]*={0,2}$/.test(a.content)
     )
-      throw Error();
+      throw malformed("An attachment has an invalid name, type or encoding");
     return {
       filename: a.file_name,
       content: a.content,
@@ -126,7 +150,7 @@ export async function prepare(m, owner, envelope, submissionExit) {
     from: addresses(m.from)[0],
     to,
     cc,
-    replyTo: addresses(m.reply_to),
+    replyTo: addresses(m.reply_to, "Reply-To"),
     attachments,
     messageId: "<" + ref + "@" + sender.split("@")[1] + ">",
     tracking:
@@ -139,21 +163,27 @@ export async function prepare(m, owner, envelope, submissionExit) {
     throw Object.assign(Error(), { status: 413 });
   for (let name of new Set(recipients.map((x) => x.split("@")[1])))
     await mx(name).catch((error) => {
-      if (
-        [
-          "NXDOMAIN",
-          "Missing or null MX",
-          "Forbidden address",
-          "Invalid domain",
-        ].includes(error.message)
-      )
-        throw error;
-      throw Object.assign(Error(), { status: 503 });
+      const reason = {
+        NXDOMAIN: "does not exist",
+        "Missing or null MX": "does not accept email (no MX record)",
+        "Forbidden address": "has no public mail server",
+        "Invalid domain": "is invalid",
+      }[error.message];
+      if (reason)
+        throw new Refusal(550, `5.1.2 Recipient domain ${name} ${reason}`);
+      throw new Refusal(
+        451,
+        `4.4.3 DNS lookup for recipient domain ${name} failed. Try again later`,
+        { status: 503 },
+      );
     });
   return { ref, sender, owner, body, recipients, due, submissionExit };
 }
 export async function enqueue(batch) {
-  if (holding()) throw Object.assign(Error(), { status: 503 });
+  if (holding())
+    throw new Refusal(451, "4.3.2 Maintenance in progress. Try again later", {
+      status: 503,
+    });
   for (const job of batch)
     await checkRecipients(
       job.recipients,
@@ -177,7 +207,11 @@ export async function enqueue(batch) {
         )
       ).rowCount
     )
-      throw Object.assign(Error(), { status: 503 });
+      throw new Refusal(
+        451,
+        "4.7.1 Sending is paused for this credential. Review it under Routing in MailTunnel",
+        { status: 503 },
+      );
     if (batch.some((j) => j.resentFrom)) {
       await db.query("select pg_advisory_xact_lock(72084)");
       let {

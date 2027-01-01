@@ -147,6 +147,30 @@ test(
     assert.match(result.response, /^250 Queued [a-f0-9]{24}$/);
     const ref = result.response.split(" ").at(-1);
     const row = await one("select * from messages where ref=$1", [ref]);
+    const campaign = await client.sendMail({
+      from: "Org News <sender@example.net>",
+      to: "visible@recipient.example.net",
+      subject: "Campaign",
+      text: "Plain",
+      html: "<p>HTML</p>",
+      messageId: "<abcdefghijklmnopqrstuvwx@example.net>",
+      headers: {
+        "List-Unsubscribe": "<https://lists.example.net/subscription/a/b>",
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        "X-Listmonk-Campaign": "3a8d681c-0c83-4f5e-932a-f756da2a194a",
+        "X-Listmonk-Subscriber": "01071ec5-0af0-4c0c-a916-2b8c40adecd4",
+      },
+    });
+    const stored = await one("select body from messages where ref=$1", [
+      campaign.response.split(" ").at(-1),
+    ]);
+    assert.equal(
+      stored.body.headers["list-unsubscribe"],
+      "<https://lists.example.net/subscription/a/b>",
+    );
+    assert.equal(stored.body.html.trim(), "<p>HTML</p>");
+    await q("delete from deliveries where ref<>$1", [ref]);
+    await q("delete from messages where ref<>$1", [ref]);
     assert.equal(row.submission_exit, exitHost);
     assert.equal(
       row.body.attachments[0].content,
@@ -160,14 +184,87 @@ test(
         { recipient: "visible@recipient.example.net", state: "queued" },
       ],
     );
+    const direct = nodemailer.createTransport({
+      host: "127.0.0.1",
+      port: await listen(submission(pem, false)),
+      requireTLS: true,
+      tls: { ca, servername: exitHost },
+      auth: { user: "fixture", pass: "fixture-password" },
+    });
+    t.after(() => direct.close());
+    const single = { ...message, cc: undefined, bcc: undefined };
+    for (const [change, responseCode, reason] of [
+      [
+        { from: "news@example.net" },
+        550,
+        /5\.7\.1 Sender address news@example\.net is not a MailTunnel identity.*Identities/,
+      ],
+      [
+        { from: "sender@unknown.example.com" },
+        550,
+        /5\.7\.1 Sender domain unknown\.example\.com is not added/,
+      ],
+      [
+        {
+          envelope: {
+            from: "return@example.net",
+            to: "visible@recipient.example.net",
+          },
+        },
+        550,
+        /5\.7\.1 From address sender@example\.net must match the envelope sender return@example\.net/,
+      ],
+      [
+        { to: "refused@invalid.example.net" },
+        550,
+        /5\.1\.2 Recipient domain invalid\.example\.net does not exist/,
+      ],
+      [{ subject: "" }, 554, /5\.6\.0 Message has no subject/],
+    ])
+      for (const [transport, via] of [
+        [client, exitHost],
+        [direct, null],
+      ]) {
+        await assert.rejects(
+          transport.sendMail({ ...single, ...change }),
+          (error) =>
+            error.responseCode === responseCode && reason.test(error.response),
+        );
+        const [logged] = await q(
+          "select * from submission_refusals order by created desc limit 1",
+        );
+        assert.equal(logged.code, responseCode);
+        assert.match(logged.reason, reason);
+        assert.equal(logged.credential, "fixture");
+        assert.equal(logged.submission_exit, via);
+        assert.match(logged.recipient, /@/);
+        assert.match(logged.sender, /@/);
+      }
+
+    // A controller fault must leave the message with the client.
+    const connect = pool.connect;
+    t.mock.method(pool, "connect", function (...args) {
+      // pool.query passes a callback, enqueue awaits the client.
+      if (args.length) return connect.apply(this, args);
+      throw new TypeError("private detail");
+    });
+    for (const transport of [client, direct])
+      await assert.rejects(
+        transport.sendMail(single),
+        (error) =>
+          error.responseCode === 451 && !/private/.test(error.response),
+      );
+    pool.connect.mock.restore();
+
     await assert.rejects(
-      client.sendMail({
-        ...message,
-        to: "refused@invalid.example.net",
-        cc: undefined,
-        bcc: undefined,
-      }),
-      { responseCode: 554 },
+      nodemailer
+        .createTransport({
+          ...client.options,
+          auth: { user: "fixture", pass: "wrong" },
+        })
+        .sendMail({ ...single, from: "news@example.net" }),
+      (error) =>
+        error.responseCode === 535 && !/identity|example/.test(error.response),
     );
     await new Promise((resolve) => controller.close(resolve));
     await assert.rejects(client.sendMail(message), { responseCode: 451 });

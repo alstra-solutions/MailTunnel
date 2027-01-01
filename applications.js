@@ -1,23 +1,23 @@
 import { q, one, hash, random } from "./db.js";
 import { domain } from "./dns.js";
 import ip from "ipaddr.js";
-export function permits(credential, address, sender, recipients) {
+// Returns why a credential may not send this message, or undefined.
+export function denial(credential, address, sender, recipients) {
   if (credential.domain && credential.domain !== sender.split("@")[1])
-    return false;
-  if (!credential.application) return true;
+    return "This credential can only send from " + credential.domain;
+  if (!credential.application) return;
   let [local, host] = sender.split("@");
   let { domains, local_part_list, allowed_recipient_domains, ip_allowlist } =
     credential;
-  if (
-    !domains.includes(host) ||
-    (local_part_list.length && !local_part_list.includes(local))
-  )
-    return false;
-  if (
+  if (!domains.includes(host))
+    return "This application is not authorized for sender domain " + host;
+  if (local_part_list.length && !local_part_list.includes(local))
+    return "This application is not authorized to send as " + sender;
+  const outside =
     allowed_recipient_domains.length &&
-    recipients.some((r) => !allowed_recipient_domains.includes(r.split("@")[1]))
-  )
-    return false;
+    recipients.find((r) => !allowed_recipient_domains.includes(r.split("@")[1]));
+  if (outside)
+    return "This application is not authorized to send to " + outside;
   if (
     ip_allowlist.length &&
     !ip_allowlist.some((cidr) => {
@@ -26,8 +26,7 @@ export function permits(credential, address, sender, recipients) {
       return network.kind() === peer.kind() && peer.match(network, bits);
     })
   )
-    return false;
-  return true;
+    return "This application does not allow connections from " + address;
 }
 function visible({ id, name, detail }) {
   let { hash: _, smtpHash, domains, ...metadata } = detail;

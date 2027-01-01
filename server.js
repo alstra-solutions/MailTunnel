@@ -15,10 +15,11 @@ import {
 } from "./bounce.js";
 import { newExit, verifyExit, provision, authorizeExit } from "./provision.js";
 import { emptySPF, sharedValue } from "./spf.js";
-import { retryPolicy, routingMaxAge, submissionError } from "./retry.js";
+import { retryPolicy, routingMaxAge, temporary } from "./retry.js";
 import { inboundSchema } from "./inbound.js";
 import { authorized, shared, sync, configured } from "./managed.js";
-import { permits } from "./applications.js";
+import { denial } from "./applications.js";
+import { Refusal } from "./refusal.js";
 import { publicController } from "./controller.js";
 import { updateManager, controllerConfigured } from "./updates.js";
 import express from "express";
@@ -207,15 +208,13 @@ app.post([base, base + "/bulk", base + "/template"], async (req, res) => {
   for (let item of batch) {
     let job = await prepare({ ...req.body, ...item }, req.owner);
     job.routingCustomer = req.routingCustomer;
-    if (
-      !permits(
-        req.credential,
-        req.socket.remoteAddress,
-        job.sender,
-        job.recipients,
-      )
-    )
-      throw Error();
+    const denied = denial(
+      req.credential,
+      req.socket.remoteAddress,
+      job.sender,
+      job.recipients,
+    );
+    if (denied) throw new Refusal(550, "5.7.1 " + denied);
     if ((bytes += JSON.stringify(job.body).length) > 26e6) throw Error();
     jobs.push(job);
   }
@@ -286,7 +285,8 @@ app.post("/admin/review", async (req, res) => {
   res.json({});
 });
 let activity = `select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check,submission_exit from deliveries join messages using(ref)
- union all select null,sender,null,recipient,'disposable_domain',0,created,null,null,null,jsonb_build_array(jsonb_build_object('reason','disposable_domain','channel',channel)),null,null,submission_exit from disposable_rejections order by created desc`;
+ union all select null,sender,null,recipient,'disposable_domain',0,created,null,null,null,jsonb_build_array(jsonb_build_object('reason','disposable_domain','channel',channel)),null,null,submission_exit from disposable_rejections
+ union all select null,sender,null,recipient,case when code<500 then 'refused_temporarily' else 'refused' end,0,created,null,null,null,jsonb_build_array(jsonb_build_object('reason',reason,'status',code::text,'customer','smtp:'||credential,'channel','smtp')),null,null,submission_exit from submission_refusals order by created desc`;
 app.get("/admin/data", async (req, res) => {
   let mailbox = await get("Mailbox");
   const relay = await get("RoutingFallback");
@@ -605,7 +605,7 @@ app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   let status = [409, 413, 422, 429, 503].includes(error.status)
     ? error.status
-    : submissionError(error).responseCode === 451
+    : temporary(error)
       ? 503
       : 400;
   if (status === 503) res.set("Retry-After", "30");
@@ -617,8 +617,9 @@ app.use((error, req, res, next) => {
     return res.status(status).json({ error: { message: "Request rejected" } });
   res.status(status).json({
     success: false,
-    message:
-      status === 503
+    message: error instanceof Refusal
+      ? error.detail
+      : status === 503
         ? "Temporarily unable to queue email."
         : "Request rejected. Check credentials, fields, DNS and duplicates.",
     data: null,
@@ -646,6 +647,11 @@ loop(
     q(
       "update complaints set note=null where note is not null and received<now()-interval '30 days'",
     ),
+  86400000,
+);
+loop(
+  () =>
+    q("delete from submission_refusals where created<now()-interval '30 days'"),
   86400000,
 );
 loop(notify, 1000);

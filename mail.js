@@ -1,7 +1,8 @@
 import { checkRecipients, DisposableError } from "./disposable.js";
 import { authenticatedReport, recordReport } from "./report-trust.js";
 import { submissionError } from "./retry.js";
-import { permits } from "./applications.js";
+import { denial } from "./applications.js";
+import { Refusal } from "./refusal.js";
 import { SMTPServer } from "smtp-server";
 import { simpleParser } from "mailparser";
 import { ImapFlow } from "imapflow";
@@ -16,6 +17,29 @@ async function credentialFor(username) {
   );
   if (row) return { ...row.detail, id: row.id, hash: row.detail.smtpHash };
   return find("SMTP", username);
+}
+// Called only for authenticated sessions. Stores no subject or content, and a
+// failed insert never changes the SMTP reply.
+async function recordRefusal(
+  { user, submissionExit, envelope },
+  { responseCode, message },
+  sender = envelope?.mailFrom?.address,
+  recipients = (envelope?.rcptTo || []).map((r) => r.address),
+) {
+  console.warn("Submission refused", responseCode, message.split(" ")[0]);
+  const listed = recipients.slice(0, 5).join(", ");
+  const more = recipients.length - 5;
+  await q(
+    "insert into submission_refusals(sender,recipient,credential,code,reason,submission_exit) values($1,$2,$3,$4,$5,$6)",
+    [
+      sender?.slice(0, 320),
+      (more > 0 ? listed + " and " + more + " more" : listed).slice(0, 1600),
+      user,
+      responseCode,
+      message,
+      submissionExit,
+    ],
+  ).catch(() => console.error("Refusal record unavailable"));
 }
 export function submission(pem, secure = true) {
   let server = new SMTPServer({
@@ -63,9 +87,9 @@ export function submission(pem, secure = true) {
         try {
           email(address.address);
         } catch {
-          return cb(
-            Object.assign(Error("5.1.7 Invalid sender"), { responseCode: 553 }),
-          );
+          const error = new Refusal(553, "5.1.7 Invalid sender");
+          if (session.user) recordRefusal(session, error, address.address, []);
+          return cb(error);
         }
       cb();
     },
@@ -85,11 +109,9 @@ export function submission(pem, secure = true) {
       try {
         email(address.address);
       } catch {
-        return cb(
-          Object.assign(Error("5.1.3 Invalid recipient"), {
-            responseCode: 553,
-          }),
-        );
+        const error = new Refusal(553, "5.1.3 Invalid recipient");
+        recordRefusal(session, error, undefined, [address.address]);
+        return cb(error);
       }
       checkRecipients(
         [address.address],
@@ -143,23 +165,38 @@ export function submission(pem, secure = true) {
       stream.on("data", (b) => {
         if (!stream.sizeExceeded) chunks.push(b);
       });
-      stream.on("error", () => cb(Error("Invalid stream")));
+      stream.on("error", () =>
+        cb(
+          Object.assign(Error("4.3.0 Message transfer failed"), {
+            responseCode: 451,
+          }),
+        ),
+      );
       stream.on("end", async () => {
+        let from;
         try {
           if (stream.sizeExceeded)
             throw Object.assign(Error(), { status: 413 });
-          if (!s.user) throw Error();
+          if (!s.user) throw new Refusal(530, "5.7.0 Authentication required");
           let m = await simpleParser(Buffer.concat(chunks), {
             skipHtmlToText: true,
             skipTextToHtml: true,
             skipImageLinks: true,
+          }).catch(() => {
+            throw new Refusal(554, "5.6.0 Message could not be parsed");
           });
-          if (
-            m.from?.value.length !== 1 ||
-            m.from.value[0].address.toLowerCase() !==
-              s.envelope.mailFrom.address.toLowerCase()
-          )
-            throw Error();
+          from = m.from?.value?.[0]?.address;
+          if (m.from?.value?.length !== 1 || !from)
+            throw new Refusal(
+              554,
+              "5.6.0 Message must have exactly one From address",
+            );
+          const envelopeFrom = s.envelope.mailFrom?.address || "";
+          if (from.toLowerCase() !== envelopeFrom.toLowerCase())
+            throw new Refusal(
+              550,
+              `5.7.1 From address ${from} must match the envelope sender ${envelopeFrom || "(empty)"}. Remove any custom Return-Path`,
+            );
           let headers = {};
           for (let [k, v] of m.headers)
             if (
@@ -178,7 +215,10 @@ export function submission(pem, secure = true) {
           }
           let credential = await credentialFor(s.user);
           if (!credential || credential.hash !== s.credentialHash)
-            throw Error();
+            throw new Refusal(
+              550,
+              "5.7.1 SMTP credential was changed or removed during this session",
+            );
           let job = await prepare(
             {
               from: m.from.value[0],
@@ -213,8 +253,13 @@ export function submission(pem, secure = true) {
             s.envelope.rcptTo.map((r) => r.address),
             s.submissionExit,
           );
-          if (!permits(credential, s.remoteAddress, job.sender, job.recipients))
-            throw Error();
+          const denied = denial(
+            credential,
+            s.remoteAddress,
+            job.sender,
+            job.recipients,
+          );
+          if (denied) throw new Refusal(550, "5.7.1 " + denied);
           job.routingCustomer = "smtp:" + s.user;
           await enqueue([job]);
           cb(null, "Queued " + job.ref);
@@ -226,6 +271,7 @@ export function submission(pem, secure = true) {
               }),
             );
           const { responseCode, message } = submissionError(error);
+          if (s.user) await recordRefusal(s, { responseCode, message }, from);
           cb(Object.assign(Error(message), { responseCode }));
         }
       });

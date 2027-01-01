@@ -24,7 +24,7 @@ Email API operations 02–06 cover JSON basic, template, bulk, scheduled listing
 
 Disposable domain policy applies to all submission credentials. A blocked recipient rejects an API batch with HTTP 422, success false, a named recipient in message and null data. SMTP rejects each matching envelope recipient with 550 5.7.1 before DATA. Other recipients can proceed. Check Activity for disposable_domain events.
 
-SMTP relay operations 01–03 cover implicit TLS and STARTTLS with PLAIN or LOGIN after encryption. A 24-hex X-Maileroo-Ref-ID, X-Tag-* and X-Maileroo-Track yes/no are recognized. MIME is reconstructed with a new Message-ID. Envelope recipients control delivery. The From address must match the authenticated sender identity and envelope sender. List-Unsubscribe and List-Unsubscribe-Post survive submission and DKIM signing. The sender application must supply the correct HTTPS unsubscribe endpoint, process requests, manage consent and remove unsubscribed recipients.
+SMTP relay operations 01–03 cover implicit TLS and STARTTLS with PLAIN or LOGIN after encryption. A 24-hex X-Maileroo-Ref-ID, X-Tag-* and X-Maileroo-Track yes/no are recognized. MIME is reconstructed with a new Message-ID. Envelope recipients control delivery. The From address must match a registered identity and the envelope sender. Refusals state the reason with a 5xx code. Controller faults and DNS lookup failures return 4xx. List-Unsubscribe and List-Unsubscribe-Post survive submission and DKIM signing. The sender application must supply the correct HTTPS unsubscribe endpoint, process requests, manage consent and remove unsubscribed recipients.
 
 ## Optional trusted inbound adapter
 

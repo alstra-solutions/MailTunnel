@@ -114,6 +114,15 @@ Choose implicit TLS on 465 or STARTTLS on 587 or 2525. The SMTP credentials
 page lists the reachable exit endpoints. The controller still validates and
 queues every accepted message, and Activity shows the submission exit.
 
+Every From address must be listed under **Identities**, even when its domain is
+already added. In Listmonk, "Send test e-mail" uses Settings → General → Default
+"from" email, and each campaign has its own From address. A refused message gets
+the same reason through an exit and on the controller, for example
+`550 5.7.1 Sender address news@example.org is not a MailTunnel identity`.
+Activity lists it as refused, or refused_temporarily for 4xx replies, with the
+reason, sender, recipient, credential and exit, but no subject or content.
+Entries are removed after 30 days. Failed logins get only a generic reply.
+
 Set `PUBLIC_CONTROLLER_SMTP=false` when the controller's SMTP endpoint is
 private. The SMTP credentials page then shows only reachable exit endpoints.
 The setting affects client setup instructions. The controller listeners stay on.
