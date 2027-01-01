@@ -26,6 +26,8 @@ create sequence if not exists template_ids start 100000;
 create table if not exists messages(ref text primary key,owner text,sender text,subject text,body jsonb,created timestamptz default now());
 create table if not exists deliveries(id text primary key,ref text references messages,recipient text,state text default 'queued',due timestamptz default now(),attempts int default 0,opened timestamptz,clicked timestamptz,links jsonb default '[]',events jsonb default '[]',unique(ref,recipient));
 alter table deliveries add column if not exists country text;
+alter table deliveries add column if not exists next_check timestamptz;
+alter table deliveries add column if not exists waiting_for text;
 create index if not exists ready on deliveries(state,due);
 create table if not exists suppressed(email text primary key,reason text,created timestamptz default now());
 `);

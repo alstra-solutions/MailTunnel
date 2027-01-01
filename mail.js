@@ -3,7 +3,7 @@ import { SMTPServer } from "smtp-server";
 import { simpleParser } from "mailparser";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
-import { find, hash, get, one, suppress, smtpHost } from "./db.js";
+import { find, hash, get, one, smtpHost } from "./db.js";
 import { prepare, enqueue } from "./queue.js";
 import { lookup, safe, domain } from "./dns.js";
 async function credentialFor(username) {
@@ -83,12 +83,20 @@ export function submission(pem, secure = true) {
                 headers["x-maileroo-track"] == null
                   ? undefined
                   : headers["x-maileroo-track"] === "yes",
-              reference_id: headers["x-maileroo-ref-id"],
+              tags: Object.fromEntries(
+                Object.entries(headers)
+                  .filter(([key]) => key.startsWith("x-tag-"))
+                  .map(([key, value]) => [key.slice(6), value]),
+              ),
+              reference_id: /^[a-f0-9]{24}$/i.test(headers["x-maileroo-ref-id"])
+                ? headers["x-maileroo-ref-id"]
+                : undefined,
               attachments: m.attachments.map((a) => ({
                 content: a.content.toString("base64"),
                 file_name: a.filename || "file",
                 content_type: a.contentType,
                 inline: !!a.cid,
+                content_id: a.cid,
               })),
             },
             credential.application ? "app:" + credential.id : "smtp:" + s.user,
@@ -111,9 +119,11 @@ export function submission(pem, secure = true) {
 }
 export async function dsn(source, address) {
   let message = await simpleParser(source, { keepDeliveryStatus: true });
+  let type = message.headers.get("content-type");
+  let format = type?.params?.["report-type"];
   if (
-    message.headers.get("content-type")?.params?.["report-type"] !==
-    "delivery-status"
+    type?.value !== "multipart/report" ||
+    !["feedback-report", "delivery-status"].includes(format)
   )
     return;
   let [user, host] = address.split("@");
@@ -127,25 +137,55 @@ export async function dsn(source, address) {
       target.toLowerCase() !== user + "+" + token + "@" + host
     )
       continue;
-    for (let attachment of message.attachments.filter(
-      (a) => a.contentType === "message/delivery-status",
+    for (let part of message.attachments.filter(
+      (a) => a.contentType === "message/" + format,
     )) {
-      for (let block of attachment.content.toString().split(/\r?\n\r?\n/)) {
-        let recipient = block
-            .match(/^Final-Recipient:\s*rfc822;\s*(\S+)/im)?.[1]
-            ?.toLowerCase(),
-          status = block.match(/^Status:\s*(5\.\d+\.\d+)\s*$/im)?.[1];
-        if (!recipient || !status || !/^Action:\s*failed\s*$/im.test(block))
-          continue;
-        let hit = await one(
-          "update deliveries set state='bounced',events=events||$3::jsonb where left(id,24)=$1 and recipient=$2 and state in ('accepted','unknown') returning id",
+      for (let block of part.content.toString().split(/\r?\n\r?\n/)) {
+        let feedback = format === "feedback-report";
+        let recipient = (
+          feedback
+            ? block.match(
+                /^Original-Rcpt-To:[ \t]*(?:rfc822;[ \t]*)?<?([^\s>]+)>?/im,
+              )
+            : block.match(/^Final-Recipient:[ \t]*rfc822;[ \t]*(\S+)/im)
+        )?.[1]?.toLowerCase();
+        if (!recipient) continue;
+        let status = block.match(
+          /^Status:[ \t]*([245]\.\d+\.\d+)[ \t]*$/im,
+        )?.[1];
+        let action = block
+          .match(/^Action:[ \t]*(failed|delayed|delivered)[ \t]*$/im)?.[1]
+          ?.toLowerCase();
+        let state;
+        if (feedback && /^Feedback-Type:[ \t]*abuse[ \t]*$/im.test(block)) {
+          state = "complained";
+          status = "abuse";
+        } else if (!feedback && action === "failed" && status?.startsWith("5."))
+          state = "bounced";
+        else if (!feedback && action === "delayed" && status?.startsWith("4."))
+          state = "delayed";
+        else if (
+          !feedback &&
+          action === "delivered" &&
+          status?.startsWith("2.")
+        )
+          state = "delivered";
+        else continue;
+        let reason =
+          state === "complained" || status === "5.1.1" ? status : null;
+        await one(
+          `with changed as (
+        update deliveries set state=$3,events=events||$4::jsonb where left(id,24)=$1 and recipient=$2
+        and (state in ('accepted','unknown') or (state='delayed' and $3!='delayed') or (state='delivered' and $3='complained')) returning recipient)
+        insert into suppressed(email,reason) select recipient,$5::text from changed where $5::text is not null on conflict do nothing returning email`,
           [
             token,
             recipient,
-            JSON.stringify([{ state: "bounced", status, time: new Date() }]),
+            state,
+            JSON.stringify([{ state, status, time: new Date() }]),
+            reason,
           ],
         );
-        if (hit && status === "5.1.1") await suppress(recipient, status);
       }
     }
   }

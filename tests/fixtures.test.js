@@ -30,8 +30,8 @@ test(
   async (t) => {
     const { gateway } = await import("../../MailTunnel-Exit/server.js");
     const { deliver } = await import("../../MailTunnel-Exit/delivery.js");
-    const { get, one, pool } = await import("../db.js");
-    const { dispatch, compose } = await import("../queue.js");
+    const { get, one, q, init, add } = await import("../db.js");
+    const { dispatch, tick } = await import("../queue.js");
     const { sendEvent } = await import("../hooks.js");
     const { update } = await import("../updates.js");
     const { listeners } = await import("../certificates.js");
@@ -83,17 +83,58 @@ test(
     let privateKey = generateKeyPairSync("rsa", {
       modulusLength: 2048,
     }).privateKey.export({ type: "pkcs8", format: "pem" });
-    let { raw } = await compose(row, {
-      domainName: "example.org",
-      keySelector: "mt",
-      privateKey,
+    if (!process.env.DATABASE_URL.endsWith("/queuefixture"))
+      throw Error("Use the isolated queuefixture database");
+    await init();
+    assert.equal(
+      (await q("select * from resources where kind='Exit Nodes'")).length,
+      0,
+    );
+    await q(
+      "update resources set detail=$1 where kind='Domains' and name='example.org'",
+      [{ private: privateKey }],
+    );
+    await q(
+      "update deliveries set due='2000-01-01',next_check=null where id=$1",
+      [row.id],
+    );
+    await add("Exit Nodes", host, {
+      ip: address,
+      paused: true,
+      verified: true,
+      authorized: true,
     });
-    let result = await dispatch(node, {
-      raw,
-      from: row.sender,
-      to: row.recipient,
-    });
-    assert.equal(result.state, "accepted");
+    t.after(() =>
+      q("delete from resources where kind='Exit Nodes' and name=$1", [host]),
+    );
+    await tick();
+    assert.equal(
+      (await one("select waiting_for from deliveries where id=$1", [row.id]))
+        .waiting_for,
+      "Enabled exit",
+    );
+    assert.equal(received.length, 0);
+    await q(
+      "update resources set detail=detail||jsonb_build_object('paused',false) where kind='Exit Nodes' and name=$1",
+      [host],
+    );
+    await q("update deliveries set next_check=null where id=$1", [row.id]);
+    let fixture = {
+      inspect: async () => [{ ok: true }],
+      send: async (target, job) => {
+        assert.equal(target.name, host);
+        assert.equal(job.to, row.recipient);
+        return dispatch(node, job);
+      },
+    };
+    await Promise.all([tick(fixture), tick(fixture)]);
+    let outcome = await one(
+      "select state,attempts,events from deliveries where id=$1",
+      [row.id],
+    );
+    assert.equal(outcome.state, "accepted");
+    assert.equal(outcome.attempts, 1);
+    assert.equal(outcome.events.length, 1);
     assert.equal(received.length, 1);
     assert.ok(received[0].secure);
     assert.ok(received[0].m.headers.has("dkim-signature"));
@@ -220,3 +261,81 @@ test.after(async () => {
   if (process.env.TEST_FIXTURE_PEM || process.env.TEST_MAIL_PASSWORD)
     await (await import("../db.js")).pool.end();
 });
+test(
+  "DSN lifecycle and feedback reports only affect matching recipients",
+  { skip: !process.env.TEST_MAIL_PASSWORD },
+  async () => {
+    let { one, q, random } = await import("../db.js");
+    let { dsn } = await import("../mail.js");
+    let row = await one(
+      "select ref from messages where owner='smtp:listmonk' limit 1",
+    );
+    let id = random(),
+      recipient = id.slice(0, 15) + "@example.org";
+    await q(
+      "insert into deliveries(id,ref,recipient,state) values ($1,$2,$3,'accepted')",
+      [id, row.ref, recipient],
+    );
+    let mailbox = "postmaster@example.org";
+    async function report(format, fields) {
+      let source = [
+        "To: postmaster+" + id.slice(0, 24) + "@example.org",
+        "From: mailer-daemon@example.org",
+        "MIME-Version: 1.0",
+        "Content-Type: multipart/report; report-type=" +
+          format +
+          "; boundary=sep",
+        "",
+        "--sep",
+        "Content-Type: text/plain",
+        "",
+        "Report",
+        "--sep",
+        "Content-Type: message/" + format,
+        "",
+        ...fields,
+        "",
+        "--sep--",
+        "",
+      ].join("\r\n");
+      await dsn(Buffer.from(source), mailbox);
+      return (await one("select state from deliveries where id=$1", [id]))
+        .state;
+    }
+    let address = "Final-Recipient: rfc822; " + recipient;
+    assert.equal(
+      await report("delivery-status", [
+        "Final-Recipient: rfc822; invalid@example.org",
+        "Action: failed",
+        "Status: 5.1.1",
+      ]),
+      "accepted",
+    );
+    assert.equal(
+      await report("delivery-status", [
+        address,
+        "Action: delayed",
+        "Status: 4.2.2",
+      ]),
+      "delayed",
+    );
+    assert.equal(
+      await report("delivery-status", [
+        address,
+        "Action: delivered",
+        "Status: 2.0.0",
+      ]),
+      "delivered",
+    );
+    assert.equal(
+      await report("feedback-report", [
+        "Feedback-Type: abuse",
+        "Original-Rcpt-To: rfc822; " + recipient,
+      ]),
+      "complained",
+    );
+    assert.ok(
+      await one("select 1 from suppressed where email=$1", [recipient]),
+    );
+  },
+);

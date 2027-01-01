@@ -146,13 +146,23 @@ app.get(base + "/scheduled", async (req, res) => {
   let page = Math.max(1, Number(req.query.page || 1)),
     per_page = Math.min(100, Math.max(1, Number(req.query.per_page || 10)));
   let results = await q(
-    `select ref reference_id,sender "from",subject,due scheduled_at,array_agg(recipient) recipients from messages join deliveries using(ref) where owner=$1 and state='queued' and due>now() and ($4::text is null or split_part(sender,'@',2)=$4) group by ref,sender,subject,due order by due limit $2 offset $3`,
+    `select ref reference_id,sender "from",subject,body->'headers' headers,body->'tags' tags,due scheduled_at,array_agg(recipient) recipients from messages join deliveries using(ref) where owner=$1 and state='queued' and due>now() and ($4::text is null or split_part(sender,'@',2)=$4) group by ref,sender,subject,body->'headers',body->'tags',due order by due limit $2 offset $3`,
     [req.owner, per_page, (page - 1) * per_page, req.query.domain],
+  );
+  let { total_count } = await one(
+    "select count(distinct ref)::int total_count from messages join deliveries using(ref) where owner=$1 and state='queued' and due>now() and ($2::text is null or split_part(sender,'@',2)=$2)",
+    [req.owner, req.query.domain],
   );
   res.json({
     success: true,
     message: "Scheduled messages",
-    data: { page, per_page, results },
+    data: {
+      page,
+      per_page,
+      total_count,
+      total_pages: Math.ceil(total_count / per_page),
+      results,
+    },
   });
 });
 app.delete(base + "/scheduled/:ref", async (req, res) => {
@@ -162,10 +172,16 @@ app.delete(base + "/scheduled/:ref", async (req, res) => {
   );
   res
     .status(rows.length ? 200 : 404)
-    .json({ success: !!rows.length, data: null });
+    .json({
+      success: !!rows.length,
+      message: rows.length
+        ? "Scheduled email deleted"
+        : "Scheduled email not found",
+      data: null,
+    });
 });
 let activity =
-  "select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events from deliveries join messages using(ref) order by created desc";
+  "select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check from deliveries join messages using(ref) order by created desc";
 app.get("/admin/data", async (req, res) => {
   let mailbox = await get("Mailbox");
   res.json({
@@ -285,6 +301,7 @@ app.post("/admin/save", async (req, res) => {
     case "Revoke SPF": {
       let detail = await find("Exit Nodes", name);
       if (!detail) throw Error();
+      const previous = JSON.stringify(detail);
       if (kind === "Pause exit") detail.paused = true;
       else if (kind === "Revoke SPF") {
         detail.authorized = false;
@@ -304,8 +321,8 @@ app.post("/admin/save", async (req, res) => {
         }
       }
       let changed = await one(
-        "update resources set detail=$2 where kind='Exit Nodes' and name=$1 and detail->>'ip'=$3 returning name",
-        [name, detail, detail.ip],
+        "update resources set detail=$2 where kind='Exit Nodes' and name=$1 and detail=$3::jsonb returning name",
+        [name, detail, previous],
       );
       if (!changed) throw Error();
       return res.json({

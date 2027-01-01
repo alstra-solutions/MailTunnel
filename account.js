@@ -17,9 +17,22 @@ export function account(app) {
       return res.status(401).json({ error: { message: "Unauthorized" } });
     next();
   });
+  app.get("/v1/dedicated-ips", async (req, res) => {
+    let ip_addresses = await q(
+      "select id,name hostname,detail->>'ip' ip_address from resources where kind='Exit Nodes' and detail->>'verified'='true'",
+    );
+    res.json({
+      data: {
+        ip_addresses,
+        can_claim: false,
+        how_many_left: 0,
+        has_dedicated_ip: ip_addresses.length,
+      },
+    });
+  });
   app.get("/v1/statistics/summary", async (req, res) => {
     let aggregate =
-      await one(`select count(*) filter(where state='accepted')::int accepted,
+      await one(`select count(*) filter(where state='delivered')::int delivered,count(*) filter(where state='accepted')::int accepted,
 count(*) filter(where state='bounced')::int bounced,
 count(opened)::int opens,count(clicked)::int clicks,
 count(*) filter(where state='suppressed')::int suppressions from deliveries`);
@@ -31,7 +44,7 @@ count(*) filter(where state='suppressed')::int suppressions from deliveries`);
       ).map(({ country, ...counts }) => [country, counts]),
     );
     res.json({
-      data: { aggregate: { ...aggregate, delivered: null }, country_data },
+      data: { aggregate: aggregate, country_data },
     });
   });
   app.get("/v1/account", (req, res) =>
@@ -39,13 +52,13 @@ count(*) filter(where state='suppressed')::int suppressions from deliveries`);
   );
   app.get("/v1/statistics/timeline", async (req, res) => {
     let rows = await q(
-      "select to_char(created at time zone 'UTC','YYYY-MM-DD') date,count(*) filter(where state='accepted')::int accepted,count(*) filter(where state='bounced')::int bounced,count(opened)::int opens,count(clicked)::int clicks,count(*) filter(where state='suppressed')::int suppressions from deliveries join messages using(ref) group by 1 order by 1 desc limit 365",
+      "select to_char(created at time zone 'UTC','YYYY-MM-DD') date,count(*) filter(where state='delivered')::int delivered,count(*) filter(where state='accepted')::int accepted,count(*) filter(where state='bounced')::int bounced,count(opened)::int opens,count(clicked)::int clicks,count(*) filter(where state='suppressed')::int suppressions from deliveries join messages using(ref) group by 1 order by 1 desc limit 365",
     );
     res.json({
       data: rows.map(({ date, ...aggregate }) => ({
         date,
         summary: {
-          aggregate: { ...aggregate, delivered: null },
+          aggregate: aggregate,
           country_data: {},
         },
       })),

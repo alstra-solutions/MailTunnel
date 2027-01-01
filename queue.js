@@ -82,6 +82,12 @@ export async function prepare(m, owner, envelope) {
     if (
       typeof a.content !== "string" ||
       typeof a.file_name !== "string" ||
+      /[\r\n]/.test(a.file_name) ||
+      (a.content_type != null &&
+        (typeof a.content_type !== "string" ||
+          /[\r\n]/.test(a.content_type))) ||
+      (a.content_id != null &&
+        (typeof a.content_id !== "string" || /[\r\n]/.test(a.content_id))) ||
       !/^[\w+/]*={0,2}$/.test(a.content)
     )
       throw Error();
@@ -90,7 +96,7 @@ export async function prepare(m, owner, envelope) {
       content: a.content,
       encoding: "base64",
       contentType: a.content_type,
-      cid: a.inline ? a.file_name : undefined,
+      cid: a.inline ? a.content_id || a.file_name : undefined,
     };
   });
   let body = {
@@ -103,6 +109,7 @@ export async function prepare(m, owner, envelope) {
     cc,
     replyTo: addresses(m.reply_to),
     attachments,
+    messageId: "<" + ref + "@" + sender.split("@")[1] + ">",
     tracking:
       (m.tracking ??
         (await find("Domains", sender.split("@")[1])).interaction_tracking) ===
@@ -237,12 +244,12 @@ due=now()+interval '30 minutes'*power(2,attempts-1),events=events||$3::jsonb whe
   )
     await suppress(row.recipient, status);
 }
-export async function tick() {
+export async function tick({ inspect = health, send = dispatch } = {}) {
   await q(
     "update deliveries set state='unknown' where state='sending' and due<now()-interval '10 minutes'",
   );
   let row = await one(
-    `select * from deliveries join messages using(ref) where state in ('queued','deferred') and due<=now() order by due limit 1`,
+    `select * from deliveries join messages using(ref) where state in ('queued','deferred') and due<=now() and (next_check is null or next_check<=now()) order by due limit 1`,
   );
   if (!row) return;
   if (await one("select 1 from suppressed where email=$1", [row.recipient]))
@@ -251,10 +258,10 @@ export async function tick() {
       [row.id],
     );
   // Move blocked work behind other due recipients without recording an SMTP attempt.
-  async function hold() {
+  async function hold(reason) {
     await q(
-      "update deliveries set due=now()+interval '5 minutes' where id=$1 and state in ('queued','deferred')",
-      [row.id],
+      "update deliveries set next_check=now()+interval '5 minutes',waiting_for=$2 where id=$1 and state in ('queued','deferred')",
+      [row.id, reason],
     );
   }
   let sender = row.sender.split("@")[1],
@@ -264,7 +271,7 @@ export async function tick() {
         n.detail.paused === false && n.detail.verified && n.detail.authorized,
     );
   if (!keys || !nodes.length || !(await find("Identities", row.sender)))
-    return hold();
+    return hold(nodes.length ? "Sender identity" : "Enabled exit");
   let index =
       Number((await one("select sum(attempts) n from deliveries")).n) %
       nodes.length,
@@ -272,16 +279,16 @@ export async function tick() {
   let valid = false;
   for (let offset = 0; offset < nodes.length; offset++) {
     node = nodes[(index + offset) % nodes.length];
-    if ((await health(sender, node)).every((x) => x.ok)) {
+    if ((await inspect(sender, node)).every((x) => x.ok)) {
       valid = true;
       break;
     }
   }
-  if (!valid) return hold();
+  if (!valid) return hold("Authentication DNS");
   try {
     await mx(row.recipient.split("@")[1]);
   } catch {
-    return hold();
+    return hold("Recipient MX");
   }
   let { raw, links } = await compose(row, {
     domainName: sender,
@@ -291,12 +298,12 @@ export async function tick() {
   let mailbox = (await get("Mailbox"))?.address;
   if (
     !(await one(
-      `update deliveries set state='sending',due=now(),attempts=attempts+1,links=$2 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
+      `update deliveries set state='sending',next_check=null,waiting_for=null,due=now(),attempts=attempts+1,links=$2 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
       [row.id, JSON.stringify(links), node.name, node.detail.ip],
     ))
   )
     return;
-  let result = await dispatch(node, {
+  let result = await send(node, {
     raw,
     from: mailbox
       ? mailbox.replace("@", "+" + row.id.slice(0, 24) + "@")

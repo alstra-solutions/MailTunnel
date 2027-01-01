@@ -432,6 +432,7 @@ function App() {
                         "recipient",
                         "subject",
                         "state",
+                        "waiting_for",
                         "attempts",
                         "events",
                         "ref",
