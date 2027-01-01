@@ -1,0 +1,33 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${SUBMISSION_PORT:-465}:2465"
+    environment:
+      ORIGIN: ${ORIGIN:?}
+      SMTP_HOST: ${SMTP_HOST:?}
+      SMTP_PEM: ${SMTP_PEM:?}
+      PUBLIC_IP: ${PUBLIC_IP:?}
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@db/postgres
+      ENROLL_HASH: ${ENROLL_HASH:?}
+      UPDATE_HOOK: ${UPDATE_HOOK:-}
+      TRUSTED_PROXY: ${TRUSTED_PROXY:-}
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U postgres"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+volumes:
+  data:

@@ -1,0 +1,557 @@
+import React, { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  startRegistration,
+  startAuthentication,
+} from "@simplewebauthn/browser";
+import {
+  Activity,
+  ArrowRight,
+  AtSign,
+  ChartColumn,
+  Check,
+  Circle,
+  Database,
+  FileCode,
+  Globe,
+  KeyRound,
+  Layers,
+  Mail,
+  Network,
+  PanelLeft,
+  Power,
+  Radio,
+  RefreshCw,
+  Route,
+  Settings,
+  ShieldCheck,
+  ShieldOff,
+  Trash2,
+} from "lucide-react";
+import { Button } from "./button";
+import { Input } from "./input";
+import "./style.css";
+async function api(url, body) {
+  let r = await fetch(
+    url,
+    body
+      ? {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {},
+  );
+  if (r.status === 401) location.reload();
+  if (!r.ok)
+    throw Error(
+      "Check your credentials, DNS and input. Duplicate entries are rejected.",
+    );
+  return r.json();
+}
+const pages = {
+  Overview: Layers,
+  Activity,
+  Deliverability: ChartColumn,
+  Domains: Globe,
+  Identities: AtSign,
+  "Exit Nodes": Route,
+  "DNS Health": Radio,
+  "SPF Flattening": Network,
+  "API Keys": KeyRound,
+  SMTP: Mail,
+  Templates: FileCode,
+  Suppressions: ShieldOff,
+  Settings,
+};
+const sections = {
+  Overview: "Monitor",
+  Domains: "Infrastructure",
+  "API Keys": "Sending",
+  Suppressions: "Manage",
+};
+const fields = {
+  Domains: ["name"],
+  Identities: ["name"],
+  "Exit Nodes": ["name", "ip"],
+  "SPF Flattening": ["name"],
+  "API Keys": ["name"],
+  SMTP: ["name"],
+  Templates: ["name", "subject", "html"],
+  Suppressions: ["csv"],
+  Mailbox: [
+    "address",
+    "imap",
+    "user",
+    "password",
+    "smtp",
+    "smtpUser",
+    "smtpPassword",
+  ],
+};
+const hints = {
+  Domains: "Sender domain",
+  Identities: "Verified-domain email",
+  "Exit Nodes": "DNS-only hostname",
+  "SPF Flattening": "Domain with strict SPF",
+  "API Keys": "Key label",
+  SMTP: "SMTP username",
+  Templates: "Numeric template ID",
+};
+function Brand() {
+  return (
+    <strong className="brand">
+      <span>
+        <Route size={20} />
+      </span>
+      MailTunnel
+    </strong>
+  );
+}
+function Login({ registered }) {
+  let [error, set] = useState("");
+  async function enter(e) {
+    e.preventDefault();
+    set("");
+    try {
+      let { options, id, register } = await api("/auth/options", {
+        code: new FormData(e.target).get("code"),
+      });
+      let response = await (register ? startRegistration : startAuthentication)(
+        { optionsJSON: options },
+      );
+      await api("/auth/finish", { id, response });
+      location.reload();
+    } catch {
+      set(
+        "Authentication failed. Check the enrollment code or try your passkey again.",
+      );
+    }
+  }
+  return (
+    <main>
+      <form className="login" onSubmit={enter}>
+        <Brand />
+        <div className="device">
+          <KeyRound size={30} />
+        </div>
+        <h1>{registered ? "Welcome back" : "Set up MailTunnel"}</h1>
+        <p>
+          {registered
+            ? "Use your administrator passkey to continue."
+            : "Enter the private enrollment code to register the administrator passkey."}
+        </p>
+        {!registered && (
+          <Input
+            required
+            name="code"
+            placeholder="Enrollment code"
+            type="password"
+          />
+        )}
+        <Button>
+          {registered ? "Sign in with passkey" : "Create passkey"}
+          <ArrowRight />
+        </Button>
+        {error && <p role="alert">{error}</p>}
+      </form>
+    </main>
+  );
+}
+function Table({ rows, columns, action }) {
+  return (
+    <div className="table">
+      <table>
+        <thead>
+          <tr>
+            {columns.map((c) => (
+              <th key={c}>{c}</th>
+            ))}
+            {action && <th />}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, i) => (
+            <tr key={i}>
+              {columns.map((c) => (
+                <td key={c}>
+                  {c === "state" ? (
+                    <b className={"tag " + row[c]}>{row[c]}</b>
+                  ) : typeof row[c] === "object" && row[c] ? (
+                    JSON.stringify(row[c])
+                  ) : (
+                    (row[c] ?? "—")
+                  )}
+                </td>
+              ))}
+              {action && <td>{action(row)}</td>}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!rows.length && <p className="empty">No records yet</p>}
+    </div>
+  );
+}
+function App() {
+  let [status, S] = useState(),
+    [data, D] = useState(),
+    [page, P] = useState("Overview"),
+    [msg, M] = useState(""),
+    [dns, N] = useState([]),
+    [menu, B] = useState(false);
+  function load() {
+    return api("/admin/data").then(D);
+  }
+  useEffect(() => {
+    api("/status")
+      .then((s) => {
+        S(s);
+        if (s.loggedIn) load();
+      })
+      .catch(() => M("Service unavailable"));
+  }, []);
+  useEffect(() => {
+    if (data) {
+      let id = setInterval(
+        () => load().catch(() => M("Unable to refresh")),
+        30000,
+      );
+      return () => clearInterval(id);
+    }
+  }, [!!data]);
+  function check() {
+    N([]);
+    api("/admin/dns")
+      .then(N)
+      .catch(() => M("DNS checks failed"));
+  }
+  function go(name) {
+    P(name);
+    M("");
+    B(false);
+    if (name === "DNS Health") check();
+  }
+  if (status && !status.loggedIn)
+    return <Login registered={status.registered} />;
+  if (!data) return <main>{msg || "Connecting…"}</main>;
+  let { resources, activity, stats, suppressed, controller, host, smtpHost } =
+    data;
+  let items = (kind) => resources.filter((x) => x.kind === kind);
+  let sum = (col, state) =>
+    stats
+      .filter((x) => !state || x.state === state)
+      .reduce((a, x) => a + x[col], 0);
+  async function save(body, path = "save") {
+    M("");
+    try {
+      let r = await api("/admin/" + path, body);
+      M(r.secret || "Saved");
+      await load();
+      return true;
+    } catch (e) {
+      M(e.message);
+    }
+  }
+  function form(kind) {
+    return (
+      <form
+        key={kind}
+        className="editor"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          let f = e.target;
+          if (await save({ kind, ...Object.fromEntries(new FormData(f)) }))
+            f.reset();
+        }}
+      >
+        {fields[kind].map((k) => (
+          <label key={k}>
+            {k === "name"
+              ? hints[kind]
+              : k === "csv"
+                ? "Email addresses or CSV with email first"
+                : k
+                    .replace("smtp", "Optional SMTP ")
+                    .replace("imap", "IMAP host")}
+            {["csv", "html"].includes(k) ? (
+              <textarea required name={k} />
+            ) : (
+              <Input
+                name={k}
+                type={/password/i.test(k) ? "password" : "text"}
+                required={!k.startsWith("smtp")}
+              />
+            )}
+          </label>
+        ))}
+        <Button>
+          {kind === "SPF Flattening"
+            ? "Flatten"
+            : kind === "Suppressions"
+              ? "Import"
+              : kind === "Mailbox"
+                ? "Save mailbox"
+                : "Add"}
+          <ArrowRight />
+        </Button>
+      </form>
+    );
+  }
+  function remove(r) {
+    return (
+      <button
+        aria-label="Remove"
+        onClick={() =>
+          confirm("Remove this entry?") &&
+          save({ kind: page, name: r.name || r.email }, "remove")
+        }
+      >
+        <Trash2 size={16} />
+      </button>
+    );
+  }
+  const steps = ["Domains", "Identities", "Exit Nodes", "API Keys"];
+  return (
+    <div className="layout">
+      <aside className={menu ? "show" : ""}>
+        <Brand />
+        {Object.entries(pages).map(([name, Icon]) => (
+          <React.Fragment key={name}>
+            {sections[name] && <small>{sections[name]}</small>}
+            <button
+              className={name === page ? "active" : ""}
+              onClick={() => go(name)}
+            >
+              <Icon size={17} />
+              {name}
+            </button>
+          </React.Fragment>
+        ))}
+        <button
+          className="logout"
+          onClick={async () => {
+            await api("/admin/logout", {});
+            location.reload();
+          }}
+        >
+          <Power size={16} />
+          Sign out
+        </button>
+      </aside>
+      <article>
+        <header>
+          <button aria-label="Menu" onClick={() => B(!menu)}>
+            <PanelLeft size={17} />
+          </button>
+          Workspace <span>/</span> {page}
+          <span className="online">● Connected</span>
+        </header>
+        <section>
+          <div className="heading">
+            <h1>{page}</h1>
+            <Button
+              variant="outline"
+              onClick={page === "DNS Health" ? check : load}
+            >
+              <RefreshCw />
+              Refresh
+            </Button>
+          </div>
+          {msg && <pre role="status">{msg}</pre>}
+          {["Overview", "Deliverability"].includes(page) && (
+            <>
+              <div className="cards">
+                {[
+                  ["Recipients", sum("total"), Database],
+                  ["MX accepted", sum("total", "accepted"), Check],
+                  ["Opened", sum("opened"), Mail],
+                  ["Clicked", sum("clicked"), Activity],
+                ].map(([label, value, Icon]) => (
+                  <div key={label}>
+                    <Icon size={18} />
+                    {label}
+                    <strong>{value}</strong>
+                  </div>
+                ))}
+              </div>
+              {page === "Overview" && (
+                <div className="panel">
+                  <h2>Connect your first sender</h2>
+                  <p>
+                    Register a sender and a remote exit, then verify every DNS
+                    record before sending.
+                  </p>
+                  {steps.map((s, i) => (
+                    <button className="step" key={s} onClick={() => go(s)}>
+                      {items(s).length ? (
+                        <ShieldCheck color="green" />
+                      ) : (
+                        <Circle />
+                      )}
+                      {i + 1}. {s}
+                      <ArrowRight />
+                    </button>
+                  ))}
+                  <button className="step" onClick={() => go("DNS Health")}>
+                    <Radio />
+                    Review DNS health
+                    <ArrowRight />
+                  </button>
+                </div>
+              )}
+              {page === "Deliverability" && (
+                <>
+                  <p>
+                    Acceptance records the MX response. Inbox placement is
+                    unknown. Opens and clicks may include automated scans.
+                  </p>
+                  <Table
+                    rows={stats}
+                    columns={["state", "total", "opened", "clicked"]}
+                  />
+                </>
+              )}
+            </>
+          )}
+          {["Activity", "Overview"].includes(page) && (
+            <>
+              <h2>
+                Recent deliveries{" "}
+                <a href="/admin/export/activity">Export CSV ↓</a>
+              </h2>
+              <Table
+                rows={activity}
+                columns={
+                  page === "Overview"
+                    ? ["recipient", "subject", "state", "created"]
+                    : [
+                        "recipient",
+                        "subject",
+                        "state",
+                        "attempts",
+                        "events",
+                        "ref",
+                        "sender",
+                        "created",
+                        "opened",
+                        "clicked",
+                      ]
+                }
+              />
+            </>
+          )}
+          {page === "DNS Health" && (
+            <>
+              <p>
+                Publish a single SPF policy per hostname. Keep SMTP and exit
+                records DNS-only. Identity checks use their sender domain.
+              </p>
+              {dns.length
+                ? dns.map((r, i) => (
+                    <div className="panel" key={i}>
+                      <b className={"tag " + (r.ok ? "accepted" : "failed")}>
+                        {r.ok ? "Pass" : "Check"}
+                      </b>{" "}
+                      {r.scope} · {r.type} · {r.name}
+                      <pre>{r.value}</pre>
+                      <p>Observed {r.actual.join(" · ") || "unavailable"}</p>
+                    </div>
+                  ))
+                : "Checking records…"}
+            </>
+          )}
+          {page === "Exit Nodes" && (
+            <div className="panel">
+              <h2>Install on a dedicated VPS</h2>
+              <p>
+                Set a DNS-only A record and matching provider PTR. Open TCP 80
+                and 443, allow outbound 25 and 853. Replace the example host
+                below.
+              </p>
+              <pre>
+                {'git clone https://github.com/alstra-solutions/MailTunnel-Exit.git\ncd MailTunnel-Exit\nprintf "%s\\n" "EXIT_HOST=mx.example.org" "CONTROLLER_KEY=' +
+                  controller +
+                  '" > .env\ndocker compose up -d --build'}
+              </pre>
+            </div>
+          )}
+          {page === "SMTP" && (
+            <pre>
+              {smtpHost} · 465 · Implicit TLS · LOGIN / PLAIN · Listmonk
+            </pre>
+          )}
+          {page === "API Keys" && (
+            <pre>
+              POST https://{host}/api/v2/emails · X-Api-Key · Copy each
+              generated secret now.
+            </pre>
+          )}
+          {fields[page] && form(page)}
+          {fields[page] &&
+            !["Suppressions", "SPF Flattening"].includes(page) && (
+              <Table
+                rows={items(page).map((r) => ({ ...r, ip: r.detail.ip }))}
+                columns={page === "Exit Nodes" ? ["name", "ip"] : ["name"]}
+                action={(r) => (
+                  <>
+                    {page === "Exit Nodes" && (
+                      <button
+                        onClick={() =>
+                          confirm("Deploy exit from GitHub?") &&
+                          save({ kind: "Update", name: r.name })
+                        }
+                      >
+                        Update{" "}
+                      </button>
+                    )}
+                    {remove(r)}
+                  </>
+                )}
+              />
+            )}
+          {page === "Suppressions" && (
+            <>
+              <h2>
+                Suppressed recipients{" "}
+                <a href="/admin/export/suppressed">Export CSV ↓</a>
+              </h2>
+              <Table
+                rows={suppressed}
+                columns={["email", "reason", "created"]}
+                action={remove}
+              />
+            </>
+          )}
+          {page === "Settings" && (
+            <>
+              <h2>Bounce mailbox</h2>
+              <p>
+                Use a dedicated plus-addressed mailbox with IMAP on 993.
+                Optional SMTP verification uses port 465. Current mailbox ·{" "}
+                {data.mailbox || "unconfigured"}
+              </p>
+              {form("Mailbox")}
+              <Button
+                disabled={!data.mailbox}
+                onClick={() => save({ kind: "Scan" })}
+              >
+                Verify and scan
+              </Button>
+              <h2>Software updates</h2>
+              <p>Requires a deployment webhook configured by your operator.</p>
+              <Button
+                onClick={() =>
+                  confirm("Redeploy from GitHub?") && save({ kind: "Update" })
+                }
+              >
+                Deploy latest main
+              </Button>
+            </>
+          )}
+        </section>
+      </article>
+    </div>
+  );
+}
+createRoot(document.getElementById("root")).render(<App />);

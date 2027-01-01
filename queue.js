@@ -1,0 +1,290 @@
+import {
+  q,
+  one,
+  find,
+  pool,
+  random,
+  origin,
+  list,
+  get,
+  suppress,
+} from "./db.js";
+import { domain, mx } from "./dns.js";
+import { health } from "./health.js";
+import { parse } from "node-html-parser";
+import nodemailer from "nodemailer";
+import https from "node:https";
+import { sign } from "node:crypto";
+export function email(s) {
+  if (
+    typeof s !== "string" ||
+    !/^[-a-z0-9_+.%=]{1,64}@[^@]+$/i.test(s) ||
+    s.includes("..") ||
+    s.startsWith(".") ||
+    s.includes(".@")
+  )
+    throw Error();
+  domain(s.split("@")[1]);
+  return s.toLowerCase();
+}
+const addresses = (a) =>
+  [a || []]
+    .flat()
+    .map((x) => ({
+      address: email(x.address),
+      name: String(x.display_name || x.name || ""),
+    }));
+export async function prepare(m, owner, envelope) {
+  let sender = email(m.from.address),
+    to = addresses(m.to),
+    cc = addresses(m.cc),
+    bcc = addresses(m.bcc);
+  if (
+    !(await find("Identities", sender)) ||
+    !(await find("Domains", sender.split("@")[1]))
+  )
+    throw Error();
+  let recipients = [
+    ...new Set(
+      envelope
+        ? envelope.map(email)
+        : [...to, ...cc, ...bcc].map((x) => x.address),
+    ),
+  ];
+  if (
+    !recipients.length ||
+    recipients.length > 100 ||
+    (!envelope && !to.length)
+  )
+    throw Error();
+  let ref = m.reference_id ?? random(12);
+  if (!/^[0-9a-f]{24}$/i.test(ref)) throw Error();
+  let due = m.scheduled_at ? new Date(m.scheduled_at) : new Date();
+  if (isNaN(+due)) throw Error();
+  if (m.template_id)
+    m = { ...m, ...(await find("Templates", String(m.template_id))) };
+  function render(s) {
+    if (typeof s === "string")
+      return s.replace(/{{\s*([\w.]+)\s*}}/g, (_, k) =>
+        String(
+          k
+            .split(".")
+            .reduce(
+              (v, i) => (v && Object.hasOwn(v, i) ? v[i] : ""),
+              m.template_data,
+            ) ?? "",
+        )
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll('"', "&quot;"),
+      );
+  }
+  let subject = render(m.subject),
+    html = render(m.html),
+    text = render(m.plain) ?? (html && parse(html).text);
+  if (!subject || subject.length > 255 || !(html || text)) throw Error();
+  let headers = {};
+  for (let [key, value] of Object.entries(m.headers || {})) {
+    if (
+      !/^(x-[a-z0-9-]+|list-(unsubscribe(-post)?|id|help))$/i.test(key) ||
+      typeof value !== "string" ||
+      /[\r\n]/.test(value)
+    )
+      throw Error();
+    headers[key] = value;
+  }
+  let attachments = (m.attachments || []).map((a) => {
+    if (
+      typeof a.content !== "string" ||
+      typeof a.file_name !== "string" ||
+      !/^[\w+/]*={0,2}$/.test(a.content)
+    )
+      throw Error();
+    return {
+      filename: a.file_name,
+      content: a.content,
+      encoding: "base64",
+      contentType: a.content_type,
+      cid: a.inline ? a.file_name : undefined,
+    };
+  });
+  let body = {
+    subject,
+    html,
+    text,
+    headers,
+    from: addresses(m.from)[0],
+    to,
+    cc,
+    replyTo: addresses(m.reply_to),
+    attachments,
+    tracking: m.tracking === true,
+    tags: m.tags,
+  };
+  if (Buffer.byteLength(JSON.stringify(body)) > 13e6) throw Error();
+  for (let name of new Set(recipients.map((x) => x.split("@")[1])))
+    await mx(name);
+  return { ref, sender, owner, body, recipients, due };
+}
+export async function enqueue(batch) {
+  let db = await pool.connect();
+  try {
+    await db.query("begin");
+    for (let { ref, sender, owner, body, recipients, due } of batch) {
+      await db.query("insert into messages values($1,$2,$3,$4,$5)", [
+        ref,
+        owner,
+        sender,
+        body.subject,
+        body,
+      ]);
+      for (let rcpt of recipients)
+        await db.query(
+          "insert into deliveries(id,ref,recipient,due,state) values($1,$2,$3,$4,case when exists(select from suppressed where email=$3) then 'suppressed' else 'queued' end)",
+          [random(), ref, rcpt, due],
+        );
+    }
+    await db.query("commit");
+  } catch (e) {
+    await db.query("rollback");
+    throw e;
+  } finally {
+    db.release();
+  }
+}
+function request(node, path, body, headers) {
+  return new Promise((resolve, reject) => {
+    let req = https.request(
+      {
+        host: node.detail.ip,
+        servername: node.name,
+        headers: { host: node.name, ...headers },
+        path,
+        method: body ? "POST" : "GET",
+        signal: AbortSignal.timeout(body ? 300000 : 10000),
+      },
+      (res) => {
+        let text = "";
+        res.on("data", (c) => {
+          text += c;
+          if (text.length > 1024) req.destroy(Error());
+        });
+        res
+          .on("error", reject)
+          .on("end", () =>
+            res.statusCode === 200 ? resolve(text) : reject(Error()),
+          );
+      },
+    );
+    req.on("error", reject).end(body);
+  });
+}
+export async function dispatch(node, job) {
+  let nonce = await request(node, "/challenge");
+  if (!/^[a-f0-9]{64}$/.test(nonce)) throw Error();
+  let payload = JSON.stringify(job);
+  let sig = sign(
+    null,
+    Buffer.from(node.name + nonce + payload),
+    (await get("pair")).private,
+  ).toString("base64");
+  return JSON.parse(
+    await request(node, "/dispatch", payload, {
+      "x-nonce": nonce,
+      "x-signature": sig,
+    }),
+  );
+}
+export async function compose(row, dkim) {
+  let body = { ...row.body },
+    links = [];
+  if (body.tracking && body.html) {
+    let doc = parse(body.html);
+    for (let a of doc.querySelectorAll("a")) {
+      let url = a.getAttribute("href");
+      if (/^https?:\/\//i.test(url)) {
+        links.push(new URL(url).href);
+        a.setAttribute(
+          "href",
+          origin + "/c/" + row.id + "/" + (links.length - 1),
+        );
+      }
+    }
+    body.html =
+      doc.toString() +
+      '<img width="1" height="1" src="' +
+      origin +
+      "/o/" +
+      row.id +
+      '">';
+  }
+  let { message } = await nodemailer
+    .createTransport({
+      streamTransport: true,
+      buffer: true,
+      newline: "windows",
+      disableFileAccess: true,
+      disableUrlAccess: true,
+      dkim,
+    })
+    .sendMail(body);
+  return { raw: message.toString("base64"), links };
+}
+export async function outcome(id, result, node) {
+  let { state, code, status } = result;
+  if (!["accepted", "deferred", "failed", "blocked", "unknown"].includes(state))
+    state = "unknown";
+  let event = { state, code, status, node, time: new Date() };
+  let row = await one(
+    `update deliveries set state=case when $2='deferred' and attempts>=5 then 'expired' else $2 end,
+due=now()+interval '30 minutes'*power(2,attempts-1),events=events||$3::jsonb where id=$1 and state='sending' returning recipient`,
+    [id, state, JSON.stringify([event])],
+  );
+  if (row && state === "failed" && status === "5.1.1")
+    await suppress(row.recipient, status);
+}
+export async function tick() {
+  await q(
+    "update deliveries set state='unknown' where state='sending' and due<now()-interval '10 minutes'",
+  );
+  let row = await one(
+    `select * from deliveries join messages using(ref) where state in ('queued','deferred') and due<=now() order by due limit 1`,
+  );
+  if (!row) return;
+  if (await one("select 1 from suppressed where email=$1", [row.recipient]))
+    return q(
+      "update deliveries set state='suppressed' where id=$1 and state in ('queued','deferred')",
+      [row.id],
+    );
+  let sender = row.sender.split("@")[1],
+    keys = await find("Domains", sender),
+    nodes = await list("Exit Nodes");
+  if (!keys || !nodes.length || !(await find("Identities", row.sender))) return;
+  let index =
+      Number((await one("select sum(attempts) n from deliveries")).n) %
+      nodes.length,
+    node = nodes[index];
+  if (!(await health(sender, node)).every((x) => x.ok)) return;
+  await mx(row.recipient.split("@")[1]);
+  let { raw, links } = await compose(row, {
+    domainName: sender,
+    keySelector: "mt",
+    privateKey: keys.private,
+  });
+  let mailbox = (await get("Mailbox"))?.address;
+  if (
+    !(await one(
+      `update deliveries set state='sending',due=now(),attempts=attempts+1,links=$2 where id=$1 and state in ('queued','deferred') and due<=now() returning id`,
+      [row.id, JSON.stringify(links)],
+    ))
+  )
+    return;
+  let result = await dispatch(node, {
+    raw,
+    from: mailbox
+      ? mailbox.replace("@", "+" + row.id.slice(0, 24) + "@")
+      : row.sender,
+    to: row.recipient,
+  }).catch(() => ({ state: "unknown" }));
+  await outcome(row.id, result, node.name);
+}

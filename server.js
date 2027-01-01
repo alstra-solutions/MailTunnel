@@ -1,0 +1,295 @@
+import express from "express";
+import { rateLimit } from "express-rate-limit";
+import crypto from "node:crypto";
+import { parse } from "csv-parse/sync";
+import { stringify } from "csv-stringify/sync";
+import {
+  q,
+  one,
+  random,
+  hash,
+  env,
+  find,
+  add,
+  get,
+  put,
+  init,
+  suppress,
+  host,
+  smtpHost,
+} from "./db.js";
+import { auth } from "./auth.js";
+import { submission, scan } from "./mail.js";
+import { prepare, enqueue, tick, email, dispatch } from "./queue.js";
+import { health, flatten } from "./health.js";
+import { domain, safe } from "./dns.js";
+await init();
+const app = express(),
+  base = "/api/v2/emails";
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.set({
+    "Cache-Control": "no-store",
+    "Content-Security-Policy":
+      "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  });
+  next();
+});
+app.get("/health", async (req, res) => {
+  await one("select 1");
+  res.json({ ok: true, smtp: !!smtp?.server?.listening });
+});
+app.use(express.json({ limit: "15mb" }));
+auth(app);
+app.get("/o/:id", async (req, res) => {
+  await q("update deliveries set opened=now() where id=$1", [req.params.id]);
+  res
+    .type("gif")
+    .send(
+      Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64"),
+    );
+});
+app.get("/c/:id/:i", async (req, res) => {
+  let hit = await one(
+    "update deliveries set clicked=now() where id=$1 returning links",
+    [req.params.id],
+  );
+  let url = hit?.links[Number(req.params.i)];
+  if (!/^https?:\/\//i.test(url)) return res.sendStatus(404);
+  res.redirect(url);
+});
+app.use(
+  base,
+  rateLimit({ limit: 300, windowMs: 60000 }),
+  async (req, res, next) => {
+    let key = hash(
+      req.get("x-api-key") ||
+        req.get("authorization")?.replace(/^Bearer /i, "") ||
+        "",
+    );
+    let result = await one(
+      "select name from resources where kind='API Keys' and detail->>'hash'=$1",
+      [key],
+    );
+    if (!result)
+      return res
+        .status(401)
+        .json({ success: false, message: "Unauthorized", data: null });
+    req.owner = key;
+    next();
+  },
+);
+app.post([base, base + "/bulk", base + "/template"], async (req, res) => {
+  let bulk = req.path.endsWith("/bulk"),
+    jobs = [];
+  let batch = bulk ? req.body.messages : [{}];
+  if (!Array.isArray(batch) || !batch.length || batch.length > 500)
+    throw Error();
+  if (
+    req.path.endsWith("/template") &&
+    !(await find("Templates", String(req.body.template_id)))
+  )
+    throw Error();
+  let bytes = 0;
+  for (let item of batch) {
+    let job = await prepare({ ...req.body, ...item }, req.owner);
+    if ((bytes += JSON.stringify(job.body).length) > 20e6) throw Error();
+    jobs.push(job);
+  }
+  await enqueue(jobs);
+  res.json({
+    success: true,
+    message: "Queued",
+    data: bulk
+      ? { reference_ids: jobs.map((j) => j.ref) }
+      : { reference_id: jobs[0].ref },
+  });
+});
+app.get(base + "/scheduled", async (req, res) => {
+  let page = Math.max(1, Number(req.query.page || 1)),
+    per_page = Math.min(100, Math.max(1, Number(req.query.per_page || 10)));
+  let results = await q(
+    `select ref reference_id,sender "from",subject,due scheduled_at,array_agg(recipient) recipients from messages join deliveries using(ref) where owner=$1 and state='queued' and due>now() and ($4::text is null or split_part(sender,'@',2)=$4) group by ref,sender,subject,due order by due limit $2 offset $3`,
+    [req.owner, per_page, (page - 1) * per_page, req.query.domain],
+  );
+  res.json({
+    success: true,
+    message: "Scheduled messages",
+    data: { page, per_page, results },
+  });
+});
+app.delete(base + "/scheduled/:ref", async (req, res) => {
+  let rows = await q(
+    "update deliveries set state='cancelled' from messages m where deliveries.ref=m.ref and m.owner=$1 and m.ref=$2 and state='queued' and due>now() returning recipient",
+    [req.owner, req.params.ref],
+  );
+  res
+    .status(rows.length ? 200 : 404)
+    .json({ success: !!rows.length, data: null });
+});
+let activity =
+  "select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events from deliveries join messages using(ref) order by created desc";
+app.get("/admin/data", async (req, res) => {
+  let mailbox = await get("Mailbox");
+  res.json({
+    resources: await q(
+      "select kind,name,detail-'hash'-'private' detail from resources order by name",
+    ),
+    stats: await q(
+      "select state,count(*)::int total,count(opened)::int opened,count(clicked)::int clicked from deliveries group by state",
+    ),
+    activity: await q(activity + " limit 100"),
+    suppressed: await q(
+      "select * from suppressed order by created desc limit 100",
+    ),
+    controller: (await get("pair")).public,
+    mailbox: mailbox?.address,
+    host,
+    smtpHost,
+    geo:
+      env.TRUSTED_PROXY === req.socket.remoteAddress
+        ? req.get("CF-IPCountry")
+        : null,
+  });
+});
+app.get("/admin/dns", async (req, res) => res.json(await health()));
+app.get("/admin/export/:kind", async (req, res) => {
+  let rows = await q(
+    req.params.kind === "suppressed" ? "select * from suppressed" : activity,
+  );
+  res
+    .attachment("export.csv")
+    .send(stringify(rows, { header: true, escape_formulas: true }));
+});
+app.post("/admin/remove", async (req, res) => {
+  let { kind, name } = req.body;
+  if (kind === "Suppressions")
+    await q("delete from suppressed where email=$1", [name]);
+  else await q("delete from resources where kind=$1 and name=$2", [kind, name]);
+  res.json({});
+});
+app.post("/admin/save", async (req, res) => {
+  let { kind, name, ip } = req.body;
+  let detail = {},
+    secret;
+  switch (kind) {
+    case "Domains": {
+      name = domain(name);
+      if ([host, smtpHost].includes(name) || (await find("Exit Nodes", name)))
+        throw Error();
+      let pair = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+      detail = {
+        private: pair.privateKey.export({ format: "pem", type: "pkcs8" }),
+        public: pair.publicKey
+          .export({ format: "der", type: "spki" })
+          .toString("base64"),
+      };
+      break;
+    }
+    case "Identities":
+      name = email(name);
+      if (!(await find("Domains", name.split("@")[1]))) throw Error();
+      break;
+    case "SMTP":
+    case "API Keys":
+      secret = random();
+      detail = { hash: hash(secret) };
+      break;
+    case "Exit Nodes":
+      name = domain(name);
+      if (
+        !safe(ip) ||
+        ip.includes(":") ||
+        [host, smtpHost].includes(name) ||
+        ip === env.PUBLIC_IP ||
+        (await find("Domains", name))
+      )
+        throw Error();
+      detail = { ip };
+      break;
+    case "Templates":
+      if (!/^\d+$/.test(name)) throw Error();
+      detail = { subject: req.body.subject, html: req.body.html };
+      break;
+    case "Mailbox": {
+      let { address, imap, user, password, smtp, smtpUser, smtpPassword } =
+        req.body;
+      if (email(address).split("@")[0].length > 39) throw Error();
+      await put("Mailbox", {
+        address: email(address),
+        imap: domain(imap),
+        user,
+        password,
+        smtp: smtp && domain(smtp),
+        smtpUser,
+        smtpPassword,
+      });
+      return res.json({});
+    }
+    case "Suppressions": {
+      let rows = parse(req.body.csv, { skip_empty_lines: true, trim: true })
+        .filter(([v]) => v !== "email")
+        .map(([v]) => email(v));
+      for (let address of rows) await suppress(address, "Manual");
+      return res.json({});
+    }
+    case "SPF Flattening":
+      return res.json({
+        secret: "v=spf1 " + (await flatten(name)).join(" ") + " -all",
+      });
+    case "Scan":
+      await scan(true);
+      return res.json({ secret: "Scan complete" });
+    case "Update": {
+      if (name) {
+        let detail = await find("Exit Nodes", name);
+        if (!detail) throw Error();
+        await dispatch({ name, detail }, { update: true });
+      } else {
+        let url = new URL(env.UPDATE_HOOK);
+        if (
+          url.protocol !== "https:" ||
+          !(await fetch(url, { method: "POST", redirect: "error" })).ok
+        )
+          throw Error();
+      }
+      return res.json({ secret: "Deployment requested" });
+    }
+    default:
+      throw Error();
+  }
+  if (typeof name !== "string" || !name.trim() || name.length > 253)
+    throw Error();
+  await add(kind, name, detail);
+  res.json({ secret });
+});
+app.use(express.static("dist"));
+app.use((e, req, res, next) =>
+  res
+    .status(e.status === 413 ? 413 : 400)
+    .json({
+      success: false,
+      message:
+        "Request rejected. Check credentials, fields, DNS and duplicates.",
+      data: null,
+    }),
+);
+let smtp;
+if (env.SMTP_PEM) {
+  smtp = submission(Buffer.from(env.SMTP_PEM, "base64"));
+  smtp.listen(Number(env.SMTP_PORT || 2465));
+}
+app.listen(Number(env.PORT || 3000), "0.0.0.0");
+async function loop(fn, ms) {
+  try {
+    await fn();
+  } catch {
+    console.warn("Background operation unavailable");
+  } finally {
+    setTimeout(() => loop(fn, ms), ms);
+  }
+}
+loop(tick, 2000);
+loop(scan, 300000);
