@@ -95,6 +95,7 @@ export function submission(pem, secure = true) {
         [address.address],
         session.envelope.mailFrom?.address,
         "smtp",
+        session.submissionExit,
       ).then(
         () => cb(),
         (error) => {
@@ -131,7 +132,11 @@ export function submission(pem, secure = true) {
               cb(null, { user: auth.username }))
             : cb(Error("Invalid credentials")),
         )
-        .catch(() => cb(Error("Unavailable")));
+        .catch(() =>
+          cb(Object.assign(Error("4.3.0 Authentication unavailable"), {
+            responseCode: 454,
+          })),
+        );
     },
     onData(stream, s, cb) {
       let chunks = [];
@@ -206,6 +211,7 @@ export function submission(pem, secure = true) {
             },
             credential.application ? "app:" + credential.id : "smtp:" + s.user,
             s.envelope.rcptTo.map((r) => r.address),
+            s.submissionExit,
           );
           if (!permits(credential, s.remoteAddress, job.sender, job.recipients))
             throw Error();

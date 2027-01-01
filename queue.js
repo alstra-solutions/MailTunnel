@@ -40,7 +40,7 @@ const addresses = (a) =>
     address: email(x.address),
     name: String(x.display_name || x.name || ""),
   }));
-export async function prepare(m, owner, envelope) {
+export async function prepare(m, owner, envelope, submissionExit) {
   let sender = email(m.from.address),
     to = addresses(m.to),
     cc = addresses(m.cc),
@@ -71,6 +71,7 @@ export async function prepare(m, owner, envelope) {
         .map((x) => x.address),
     sender,
     envelope ? "smtp" : "api",
+    submissionExit,
   );
   let ref = m.reference_id ?? random(12);
   if (!/^[0-9a-f]{24}$/i.test(ref)) throw Error();
@@ -148,7 +149,7 @@ export async function prepare(m, owner, envelope) {
         throw error;
       throw Object.assign(Error(), { status: 503 });
     });
-  return { ref, sender, owner, body, recipients, due };
+  return { ref, sender, owner, body, recipients, due, submissionExit };
 }
 export async function enqueue(batch) {
   if (holding()) throw Object.assign(Error(), { status: 503 });
@@ -157,6 +158,7 @@ export async function enqueue(batch) {
       job.recipients,
       job.sender,
       job.resentFrom ? "resend" : "queue",
+      job.submissionExit,
     );
   let db = await pool.connect();
   try {
@@ -195,10 +197,11 @@ export async function enqueue(batch) {
       recipients,
       due,
       resentFrom,
+      submissionExit,
     } of batch) {
       await db.query(
-        "insert into messages(ref,owner,sender,subject,body,resent_from) values($1,$2,$3,$4,$5,$6)",
-        [ref, owner, sender, body.subject, body, resentFrom],
+        "insert into messages(ref,owner,sender,subject,body,resent_from,submission_exit) values($1,$2,$3,$4,$5,$6,$7)",
+        [ref, owner, sender, body.subject, body, resentFrom, submissionExit],
       );
       for (let rcpt of recipients)
         await db.query(

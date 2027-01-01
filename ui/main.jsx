@@ -506,6 +506,7 @@ function App() {
                         "events",
                         "ref",
                         "sender",
+                        "submission_exit",
                         "created",
                         "opened",
                         "clicked",
@@ -562,14 +563,45 @@ function App() {
                     controller +
                     '" > .env\ndocker compose up -d --build'}
                 </pre>
+                <p>
+                  Use the exit service hostname for inbound SMTP. Point its
+                  DNS-only A record at the exit IP. Caddy issues the TLS
+                  certificate for that hostname.
+                </p>
+                <p>
+                  On the VPS, run the submission installer from
+                  /opt/mailtunnel-exit. Allow inbound TCP 465, 587 and 2525 on
+                  both the VPS firewall and the provider firewall. Enable
+                  submission in the exit row and review DNS Health.
+                </p>
+                <pre>sudo bash deploy/submission-install.sh {host}</pre>
               </details>
             </div>
           )}
           {page === "SMTP" && (
-            <pre>
-              {smtpHost} · 465 / 2465 · Implicit TLS (443 with configured SNI
-              proxy) · 587 / 2525 STARTTLS · LOGIN / PLAIN · Listmonk
-            </pre>
+            <div className="panel">
+              {data.publicControllerSmtp && <p>
+                {smtpHost} · 465 / 2465 · Implicit TLS (443 with configured SNI
+                proxy) · 587 / 2525 STARTTLS
+              </p>}
+              {Object.entries(data.submission || {}).map(([name, result]) =>
+                result.ports.length > 0 && (
+                  <p key={name}>
+                    {name} · {result.ports.map((port) =>
+                      `${port} (${port === 465 ? "Implicit TLS" : "STARTTLS"})`,
+                    ).join(" · ")}
+                  </p>
+                ),
+              )}
+              {!data.publicControllerSmtp &&
+                !Object.values(data.submission || {}).some((result) => result.ports.length) &&
+                <p>No public SMTP endpoint is ready. See Exit Nodes for listener status.</p>}
+              <p>
+                In Listmonk or another SMTP client, use the listed hostname,
+                port and encryption mode. Keep certificate verification enabled
+                and use the same SMTP username and password on any listed host.
+              </p>
+            </div>
           )}
           {page === "API Keys" && (
             <pre>
@@ -641,10 +673,13 @@ function App() {
                   delivery: r.detail.paused === false ? "Enabled" : "Paused",
                   pairing: r.detail.verified ? "Verified" : "Pending",
                   spf: r.detail.authorized ? "Authorized" : "Off",
+                  submission: data.submission?.[r.name]?.status || "Disabled",
+                  smtp_ports: data.submission?.[r.name]?.ports.join(", ") || "—",
+                  rate_limited: data.submission?.[r.name]?.limited || 0,
                 }))}
                 columns={
                   page === "Exit Nodes"
-                    ? ["name", "ip", "pairing", "spf", "delivery"]
+                    ? ["name", "ip", "pairing", "spf", "delivery", "submission", "smtp_ports", "rate_limited"]
                     : ["name"]
                 }
                 action={(r) => (
@@ -658,6 +693,17 @@ function App() {
                         >
                           Verify
                         </button>
+                        {r.detail.verified && (
+                          <button
+                            onClick={() => save({
+                              kind: "Exit submission",
+                              name: r.name,
+                              enable: !r.detail.submission,
+                            })}
+                          >
+                            {r.detail.submission ? "Disable submission" : "Enable submission"}
+                          </button>
+                        )}
                         {r.detail.verified && (
                           <button
                             onClick={() =>

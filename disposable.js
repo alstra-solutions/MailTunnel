@@ -61,12 +61,12 @@ export class DisposableError extends Error {
     this.status = 422;
   }
 }
-export async function checkRecipients(recipients, sender, channel) {
+export async function checkRecipients(recipients, sender, channel, submissionExit) {
   const rejected = recipients.filter((a) => blocked(a));
   if (!rejected.length) return;
   await q(
-    "insert into disposable_rejections(recipient,sender,channel) select unnest($1::text[]),$2,$3",
-    [rejected, sender, channel],
+    "insert into disposable_rejections(recipient,sender,channel,submission_exit) select unnest($1::text[]),$2,$3,$4",
+    [rejected, sender, channel, submissionExit],
   );
   throw new DisposableError(rejected[0]);
 }

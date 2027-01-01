@@ -41,6 +41,11 @@ import {
 } from "./db.js";
 import { auth } from "./auth.js";
 import { startMail } from "./certificates.js";
+import {
+  exitIntake,
+  exitSubmissionRoute,
+  submissionHealth,
+} from "./exit-submission.js";
 import { scan } from "./mail.js";
 import { prepare, enqueue, tick, email, dispatch } from "./queue.js";
 import { health, exitRecords, spfPreview } from "./health.js";
@@ -126,6 +131,8 @@ app.get("/health", async (req, res) => {
 });
 reports(app, dispatch);
 publicReports(app);
+const exitSubmission = exitIntake(() => smtp?.starttls);
+exitSubmissionRoute(app, exitSubmission);
 app.use(express.json({ limit: "26mb" }));
 auth(app);
 disposable.routes(app);
@@ -272,11 +279,20 @@ app.post("/admin/review", async (req, res) => {
   await review(req.body);
   res.json({});
 });
-let activity = `select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check from deliveries join messages using(ref)
- union all select null,sender,null,recipient,'disposable_domain',0,created,null,null,null,jsonb_build_array(jsonb_build_object('reason','disposable_domain','channel',channel)),null,null from disposable_rejections order by created desc`;
+let activity = `select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check,submission_exit from deliveries join messages using(ref)
+ union all select null,sender,null,recipient,'disposable_domain',0,created,null,null,null,jsonb_build_array(jsonb_build_object('reason','disposable_domain','channel',channel)),null,null,submission_exit from disposable_rejections order by created desc`;
 app.get("/admin/data", async (req, res) => {
   let mailbox = await get("Mailbox");
+  const submission = Object.fromEntries(await Promise.all(
+    (await list("Exit Nodes")).filter((node) => node.detail.submission).map(
+      async (node) => [node.name, {
+        ...await submissionHealth(node),
+        limited: exitSubmission.status(node.name),
+      }],
+    ),
+  ));
   res.json({
+    submission,
     disposable: {
       ...disposable.details(),
       ...(await one(
@@ -315,6 +331,7 @@ app.get("/admin/data", async (req, res) => {
     mailbox: mailbox?.address,
     host,
     smtpHost,
+    publicControllerSmtp: env.PUBLIC_CONTROLLER_SMTP !== "false",
     geo:
       env.TRUSTED_PROXY === req.socket.remoteAddress
         ? req.get("CF-IPCountry")
@@ -323,6 +340,19 @@ app.get("/admin/data", async (req, res) => {
 });
 app.get("/admin/dns", async (req, res) => {
   const records = await health();
+  for (const node of await list("Exit Nodes")) {
+    if (!node.detail.submission) continue;
+    const result = await submissionHealth(node);
+    records.push({
+      scope: "Exit SMTP submission",
+      name: node.name,
+      type: "TLS",
+      ok: result.status === "Ready",
+      value: "DNS-only A to " + node.detail.ip +
+        ". Allow inbound TCP 465 (implicit TLS), 587 and 2525 (STARTTLS) on the VPS and provider firewall.",
+      actual: result.ports.map(String),
+    });
+  }
   const cfg = bounceConfig();
   if (cfg)
     for (const receiver of await receivers(cfg)) {
@@ -426,6 +456,15 @@ app.post("/admin/save", async (req, res) => {
         await put("managedSPF", true);
       } else await put("managedSPF", false);
       return res.json({});
+    }
+    case "Exit submission": {
+      if (typeof req.body.enable !== "boolean") throw Error();
+      const changed = await one(
+        "update resources set detail=jsonb_set(detail,'{submission}',to_jsonb($2::boolean)) where kind='Exit Nodes' and name=$1 and detail->>'verified'='true' returning name",
+        [name, req.body.enable],
+      );
+      if (!changed) throw Error();
+      return res.json({ secret: "Saved" });
     }
     case "Verify exit":
     case "Enable exit":

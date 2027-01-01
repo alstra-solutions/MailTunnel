@@ -98,3 +98,20 @@ Open **Disposable domains** for the active count, source, last attempt, last suc
 The bundled [groundcat/disposable-email-domain-list](https://github.com/groundcat/disposable-email-domain-list) snapshot is distributed under the [MIT license](disposable/LICENSE), copyright 2019 yzyjim. The controller initializes PostgreSQL from the bundled TXT file offline. It checks the upstream [TXT](https://github.com/groundcat/disposable-email-domain-list/raw/master/domains.txt) daily and generates the equivalent [JSON string array](https://github.com/groundcat/disposable-email-domain-list/raw/master/domains.json) from the same active entries. Fetches require HTTPS, HTTP 200, no redirects, at most 2 MiB and 15 seconds. Failed validation keeps the last good list. Duplicates, malformed entries, lists under 10,000 or over 100,000 entries and drops greater than 20% against the active or bundled count are rejected.
 
 Run node --test tests/disposable.test.js for offline checks. To exercise the authenticated endpoints, start a local controller on an empty loopback PostgreSQL database named disposabletest with no exits. Set ORIGIN to its HTTP address on 127.0.0.1, SMTP_PORT to its implicit TLS port and TEST_DISPOSABLE to the fixture CA path for a certificate covering second.example.org. Use the same DATABASE_URL and ORIGIN for the test. SMTP resets before DATA.
+## Submit through a paired exit
+
+Verify the node on **Exit Nodes**, then follow the submission installer shown
+there. Use the DNS-only exit service hostname with its A record and matching
+provider PTR. Caddy issues the certificate for the exit hostname. Allow inbound
+TCP 465, 587 and 2525 on the VPS and in the provider firewall.
+
+Use **Enable submission** for that exit. DNS Health shows which of its SMTP
+ports respond with a valid certificate. In the client, use the same SMTP
+credential, sender identity and TLS verification you use for the controller.
+Choose implicit TLS on 465 or STARTTLS on 587 or 2525. The SMTP credentials
+page lists the reachable exit endpoints. The controller still validates and
+queues every accepted message, and Activity shows the submission exit.
+
+Set `PUBLIC_CONTROLLER_SMTP=false` when the controller's SMTP endpoint is
+private. The SMTP credentials page then shows only reachable exit endpoints.
+The setting affects client setup instructions. The controller listeners stay on.

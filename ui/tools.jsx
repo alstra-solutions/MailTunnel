@@ -35,7 +35,7 @@ export function Records({ records }) {
   const group = (r) =>
     r.scope.startsWith("Sender")
       ? "Identity"
-      : r.scope === "Exit"
+      : r.scope.startsWith("Exit")
         ? "Exit"
         : r.scope.startsWith("Service") || r.scope.startsWith("Shared")
           ? "Service"
@@ -59,7 +59,7 @@ export function Records({ records }) {
             <div key={label}>
               <h3>{label}</h3>
               {list.map((r, i) => {
-                const diagnostic = ["STARTTLS", "CNAME"].includes(r.type);
+                const diagnostic = ["STARTTLS", "CNAME", "TLS"].includes(r.type);
                 const options =
                   r.choices ||
                   (r.type === "MX"
