@@ -1,3 +1,4 @@
+import { config as bounceConfig, returnPath, receivers } from "./bounce.js";
 import { retryPolicy } from "./retry.js";
 import { enforceLimits } from "./limits.js";
 import { render, scheduled } from "./templates.js";
@@ -192,7 +193,7 @@ export async function enqueue(batch) {
     db.release();
   }
 }
-function request(node, path, body, headers) {
+function request(node, path, body, headers, control = false) {
   return new Promise((resolve, reject) => {
     let req = https.request(
       {
@@ -202,7 +203,7 @@ function request(node, path, body, headers) {
         headers: { host: node.name, ...headers },
         path,
         method: body ? "POST" : "GET",
-        signal: AbortSignal.timeout(body ? 1200000 : 10000),
+        signal: AbortSignal.timeout(body && !control ? 1200000 : 7000),
       },
       (res) => {
         let text = "";
@@ -230,10 +231,16 @@ export async function dispatch(node, job) {
     (await get("pair")).private,
   ).toString("base64");
   return JSON.parse(
-    await request(node, "/dispatch", payload, {
-      "x-nonce": nonce,
-      "x-signature": sig,
-    }),
+    await request(
+      node,
+      "/dispatch",
+      payload,
+      {
+        "x-nonce": nonce,
+        "x-signature": sig,
+      },
+      !job.raw,
+    ),
   );
 }
 export async function compose(row, dkim) {
@@ -350,19 +357,40 @@ export async function tick({ inspect = health, send = dispatch } = {}) {
     privateKey: keys.private,
   });
   let mailbox = (await get("Mailbox"))?.address;
+  const cfg = bounceConfig();
+  let path;
+  if (cfg) {
+    const targets = await receivers(cfg);
+    if (!targets.length) return hold("Bounce receiver");
+    for (const receiver of targets)
+      if (
+        !(await dispatch(receiver, { bounceReady: true }).catch(() => null))
+          ?.ready
+      )
+        return hold("Bounce receiver");
+    path = returnPath(sender, cfg);
+  }
   if (
     !(await one(
-      `update deliveries set state='sending',next_check=null,waiting_for=null,due=now(),attempts=attempts+1,links=$2 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
-      [row.id, JSON.stringify(links), node.name, node.detail.ip],
+      `update deliveries set state='sending',next_check=null,waiting_for=null,due=now(),attempts=attempts+1,links=$2,bounce_hash=$5 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,
+      [
+        row.id,
+        JSON.stringify(links),
+        node.name,
+        node.detail.ip,
+        path?.digest || null,
+      ],
     ))
   )
     return;
   let result = await send(node, {
     raw,
     attempt: row.attempts + 1,
-    from: mailbox
-      ? mailbox.replace("@", "+" + row.id.slice(0, 24) + "@")
-      : row.sender,
+    from: path
+      ? path.address
+      : mailbox
+        ? mailbox.replace("@", "+" + row.id.slice(0, 24) + "@")
+        : row.sender,
     to: row.recipient,
   }).catch(() => ({ state: "unknown" }));
   await outcome(row.id, result, node.name);

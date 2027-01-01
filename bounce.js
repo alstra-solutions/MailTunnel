@@ -1,0 +1,176 @@
+import { domain } from "./dns.js";
+import { env, find, one, hash, random, list } from "./db.js";
+import { simpleParser } from "mailparser";
+import express from "express";
+import { rateLimit } from "express-rate-limit";
+
+export function config(settings = env) {
+  const mode = settings.BOUNCE_MODE || "aligned";
+  if (mode === "mailbox") return null;
+  if (!["aligned", "shared"].includes(mode)) throw Error("Invalid bounce mode");
+  const exits = settings.BOUNCE_EXITS
+    ? settings.BOUNCE_EXITS.split(",").map(domain)
+    : [];
+  const shared = mode === "shared" ? domain(settings.BOUNCE_DOMAIN) : null;
+  if (exits.includes(shared)) throw Error("Bounce domain must be distinct");
+  return { mode, exits, shared };
+}
+export function bounceDomain(sender, cfg) {
+  const target = domain(cfg.shared || "bounce." + sender);
+  if (cfg.exits.includes(target) || target.length > 190)
+    throw Error("Invalid bounce domain");
+  return target;
+}
+export function returnPath(sender, cfg) {
+  const address = "b-" + random(24) + "@" + bounceDomain(sender, cfg);
+  return { address, digest: hash(address) };
+}
+async function parseReport(source, recipient) {
+  if (typeof source !== "string" || source.length > 699052) return;
+  const raw = Buffer.from(source, "base64");
+  if (!raw.length || raw.length > 524288 || raw.toString("base64") !== source)
+    return;
+  let mail;
+  try {
+    mail = await simpleParser(raw, {
+      keepDeliveryStatus: true,
+      skipHtmlToText: true,
+      skipTextToHtml: true,
+      skipImageLinks: true,
+    });
+  } catch {
+    return;
+  }
+  const type = mail.headers.get("content-type");
+  if (
+    type?.value !== "multipart/report" ||
+    type.params?.["report-type"] !== "delivery-status"
+  )
+    return;
+  const parts = mail.attachments.filter(
+    (a) => a.contentType === "message/delivery-status",
+  );
+  if (parts.length !== 1) return;
+  const matches = [];
+  for (const part of parts[0].content.toString().split(/\r?\n\r?\n/)) {
+    const field = (key) => {
+      const m = [
+        ...part.matchAll(new RegExp("^" + key + ":[ \\t]*(.+)$", "gim")),
+      ];
+      return m.length === 1 ? m[0][1].trim().toLowerCase() : "";
+    };
+    const action = field("Action"),
+      status = field("Status");
+    if (
+      field("Final-Recipient").match(/^rfc822;[ \t]*(\S+)$/)?.[1] !== recipient
+    )
+      continue;
+    if (
+      !/^[245]\.\d{1,3}\.\d{1,3}$/.test(status) ||
+      !Object.hasOwn({ failed: 5, delayed: 4, delivered: 2 }, action) ||
+      { failed: 5, delayed: 4, delivered: 2 }[action] !== Number(status[0])
+    )
+      return;
+    matches.push({ action, status });
+  }
+  if (matches.length === 1) return matches[0];
+}
+export async function receive(body, cfg, dispatch) {
+  if (
+    !cfg ||
+    typeof body.exit !== "string" ||
+    (cfg.exits.length && !cfg.exits.includes(body.exit)) ||
+    typeof body.nonce !== "string" ||
+    !/^[a-f0-9]{64}$/.test(body.nonce) ||
+    typeof body.address !== "string" ||
+    !/^b-[0-9a-f]{48}@[a-z0-9.-]{1,190}$/.test(body.address)
+  )
+    return 422;
+  const node = await find("Exit Nodes", body.exit);
+  if (!node?.verified) return 503;
+  const row = await one(
+    "select id,state,recipient,sender from deliveries join messages using(ref) where bounce_hash=$1",
+    [hash(body.address)],
+  );
+  if (
+    !row ||
+    body.address.split("@")[1] !== bounceDomain(row.sender.split("@")[1], cfg)
+  )
+    return 422;
+  if (row.state === "sending") return 503;
+  if (
+    !["accepted", "unknown", "delayed", "delivered", "bounced"].includes(
+      row.state,
+    )
+  )
+    return 422;
+  const proof = await dispatch(
+    { name: body.exit, detail: node },
+    { confirmBounce: hash(JSON.stringify(body)) },
+  );
+  if (proof?.confirmed !== true) return 503;
+  if (body.source === undefined) return 204;
+  const report = await parseReport(body.source, row.recipient);
+  if (!report) return 422;
+  // A recipient can see Return-Path. A correlated DSN is evidence, never
+  // authority to suppress an address, mark delivery or initiate a retry.
+  const receipt = await one(
+    `with added as (
+ insert into bounce_reports(delivery,action,status) values($1,$2,$3)
+ on conflict do nothing returning delivery),
+ logged as (update deliveries set events=events||$4::jsonb where id in(select delivery from added) returning id)
+ select exists(select from logged) or exists(select from bounce_reports where delivery=$1 and action=$2 and status=$3) as saved`,
+    [
+      row.id,
+      report.action,
+      report.status,
+      JSON.stringify([
+        { state: "unverified_dsn", ...report, time: new Date() },
+      ]),
+    ],
+  );
+  return receipt?.saved ? 204 : 503;
+}
+export function reports(app, dispatch, cfg = config()) {
+  if (!cfg) return;
+  let active = 0;
+  app.post(
+    "/bounce-report",
+    rateLimit({ windowMs: 60000, limit: 240 }),
+    (req, res, next) => {
+      if (
+        active >= 12 ||
+        !req.is("application/json") ||
+        !/^\d+$/.test(req.get("content-length")) ||
+        Number(req.get("content-length")) > 701000
+      )
+        return res.sendStatus(503);
+      active++;
+      let done = false;
+      const release = () => {
+        if (!done) {
+          active--;
+          done = true;
+        }
+      };
+      res.once("close", release);
+      res.once("finish", release);
+      next();
+    },
+    express.json({ limit: 701000, inflate: false }),
+    async (req, res) => {
+      try {
+        res.status(await receive(req.body, cfg, dispatch)).end();
+      } catch {
+        res.status(503).end();
+      }
+    },
+  );
+}
+
+export async function receivers(cfg) {
+  return (await list("Exit Nodes")).filter(
+    (n) =>
+      n.detail.verified && (!cfg.exits.length || cfg.exits.includes(n.name)),
+  );
+}

@@ -580,8 +580,8 @@ function App() {
               <h2>Authorize the envelope sender</h2>
               <p>
                 Verify an exit and authorize its IP for SPF while delivery stays
-                paused. Use the bounce mailbox domain when configured. Otherwise
-                use each sender domain.
+                paused. Check DNS Health for the effective return path. Native
+                mode uses bounce under each sender domain by default.
               </p>
               <p>
                 DNS Health shows direct IPs and a shared include. Publish one
@@ -742,15 +742,43 @@ function App() {
           )}
           {page === "Settings" && (
             <>
+              <h2>Bounce routing</h2>
+              <p>
+                {data.bounce
+                  ? "Exit receiver · " +
+                    (data.bounce.exits.join(", ") || "all verified exits") +
+                    " · " +
+                    (data.bounce.shared || "bounce subdomain of each sender")
+                  : "External mailbox mode · exit listener disabled"}
+              </p>
+              <details>
+                <summary>Configure an optional exit receiver</summary>
+                <p>
+                  Install the bounce receiver on a verified exit first. Allow
+                  inbound TCP 25 and use a valid STARTTLS certificate.
+                  BOUNCE_EXITS optionally restricts the list to comma-separated
+                  verified hostnames. Set BOUNCE_MODE to aligned for bounce
+                  under each sender domain or shared with a dedicated
+                  BOUNCE_DOMAIN. Publish only the MX and SPF shown in DNS Health
+                  for that return path. Use relaxed SPF alignment for sender
+                  subdomains. Shared domains need aligned DKIM for DMARC. Keep
+                  prior mailboxes available for older reports.
+                </p>
+                <p>
+                  Activity labels exit reports unverified_dsn. Review the
+                  evidence before suppressing an address. Reports never enable
+                  automatic retries.
+                </p>
+              </details>
               <h2>Bounce mailbox</h2>
               <p>
                 Immediate SMTP failures are recorded automatically. To track
                 later bounces, enter a dedicated mailbox such as
                 bounces@example.org and its IMAP credentials (TLS port 993). Its
                 provider must deliver bounces+tag@example.org to that same inbox
-                and preserve the tagged To address. The mailbox domain becomes
-                the envelope sender domain for SPF. SMTP on port 465 is optional
-                for credential verification. Current mailbox ·{" "}
+                and preserve the tagged To address. Only mailbox mode uses the
+                mailbox domain as the SPF envelope sender. SMTP on port 465 is
+                optional for credential verification. Current mailbox ·{" "}
                 {data.mailbox || "unconfigured"}
               </p>
               {form("Mailbox")}

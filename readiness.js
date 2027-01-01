@@ -1,3 +1,4 @@
+import { config, bounceDomain } from "./bounce.js";
 import { env, find, get, hash, pool } from "./db.js";
 import { spfPreview } from "./health.js";
 import { authorized, shared } from "./managed.js";
@@ -29,10 +30,12 @@ try {
         !(await find("Domains", sender))
       )
         throw Error();
-      const envelope = (await get("Mailbox"))?.address.split("@")[1] || sender;
+      const cfg = config();
+      const envelope = cfg
+        ? bounceDomain(sender, cfg)
+        : (await get("Mailbox"))?.address.split("@")[1] || sender;
       const ips = await authorized();
       if (
-        envelope !== sender ||
         !ips.includes(ip) ||
         !(await spfPreview(envelope, ips)).ok ||
         !(await lookup(shared, "TXT", true)).includes(sharedValue(ips))

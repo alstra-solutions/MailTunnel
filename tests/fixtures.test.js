@@ -76,6 +76,12 @@ test(
       ),
     );
     let node = { name: host, detail: { ip: address }, port: gatewayPort };
+    const previous = process.env.BOUNCE_MODE;
+    process.env.BOUNCE_MODE = "mailbox";
+    t.after(() => {
+      if (previous) process.env.BOUNCE_MODE = previous;
+      else delete process.env.BOUNCE_MODE;
+    });
     let row = await one(
       "select * from messages join deliveries using(ref) where owner='smtp:listmonk' and state='queued' order by created desc limit 1",
     );

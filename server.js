@@ -1,3 +1,4 @@
+import { config as bounceConfig, reports, receivers } from "./bounce.js";
 import { newExit, verifyExit, provision, authorizeExit } from "./provision.js";
 import { emptySPF, sharedValue } from "./spf.js";
 import { retryPolicy, submissionError } from "./retry.js";
@@ -15,6 +16,7 @@ import {
   q,
   one,
   random,
+  list,
   hash,
   env,
   find,
@@ -69,6 +71,7 @@ app.get("/health", async (req, res) => {
     certificateExpires: smtp?.expires(),
   });
 });
+reports(app, dispatch);
 app.use(express.json({ limit: "26mb" }));
 auth(app);
 import { account } from "./account.js";
@@ -215,6 +218,7 @@ app.get("/admin/data", async (req, res) => {
     emptySPF,
     managedReady: configured(),
     managedEnabled: !!(await get("managedSPF")),
+    bounce: bounceConfig(),
     mailbox: mailbox?.address,
     host,
     smtpHost,
@@ -224,7 +228,26 @@ app.get("/admin/data", async (req, res) => {
         : null,
   });
 });
-app.get("/admin/dns", async (req, res) => res.json(await health()));
+app.get("/admin/dns", async (req, res) => {
+  const records = await health();
+  const cfg = bounceConfig();
+  if (cfg)
+    for (const receiver of await receivers(cfg)) {
+      const ok =
+        (await dispatch(receiver, { bounceReady: true }).catch(() => null))
+          ?.ready === true;
+      records.push({
+        scope: "Signed listener check",
+        name: receiver.name,
+        type: "STARTTLS",
+        ok,
+        value:
+          "Verify TCP 25 externally too. A running listener does not prove firewall reachability.",
+        actual: [ok ? "Listener running" : "Unavailable"],
+      });
+    }
+  res.json(records);
+});
 app.get("/admin/export/:kind", async (req, res) => {
   let rows = await q(
     req.params.kind === "suppressed" ? "select * from suppressed" : activity,
@@ -330,6 +353,22 @@ app.post("/admin/save", async (req, res) => {
             if (!(await exitRecords({ name, detail })).every((r) => r.ok))
               throw Error();
             if (!detail.authorized || req.body.confirm !== true) throw Error();
+            const cfg = bounceConfig();
+            if (cfg) {
+              const nodes = await receivers(cfg);
+              const domains = await list("Domains");
+              if (!nodes.length || !domains.length) throw Error();
+              for (const receiver of nodes)
+                if (!(await dispatch(receiver, { bounceReady: true })).ready)
+                  throw Error();
+              for (const sender of domains)
+                if (
+                  !(await health(sender.name, { name, detail })).every(
+                    (r) => r.ok,
+                  )
+                )
+                  throw Error();
+            }
             detail.paused = false;
           }
         }
