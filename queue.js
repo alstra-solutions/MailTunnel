@@ -1,3 +1,4 @@
+import { holding } from "./maintenance.js";
 import { annotate } from "./complaints.js";
 import { hash } from "./db.js";
 import { config as bounceConfig, returnPath, receivers } from "./bounce.js";
@@ -140,6 +141,7 @@ export async function prepare(m, owner, envelope) {
   return { ref, sender, owner, body, recipients, due };
 }
 export async function enqueue(batch) {
+  if (holding()) throw Object.assign(Error(), { status: 503 });
   let db = await pool.connect();
   try {
     await db.query("begin");
@@ -317,6 +319,7 @@ events=events||$3::jsonb where id=$1 and state='sending' returning recipient`,
     await suppress(row.recipient, status);
 }
 export async function tick({ inspect = health, send = dispatch } = {}) {
+  if (holding()) return;
   await q(
     "update deliveries set state='unknown' where state='sending' and due<now()-interval '25 minutes'",
   );

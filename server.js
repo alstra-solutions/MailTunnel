@@ -1,3 +1,4 @@
+import { probeWindow, windowStatus } from "./maintenance.js";
 import { activate, activationReceipt } from "./activation.js";
 import { publicReports, reviewSQL, review } from "./complaints.js";
 import { verified, sample } from "./tester.js";
@@ -108,11 +109,13 @@ if (env.CHECK_PAUSED_RECEIVERS === "true" && bounceConfig()) {
     receiverCheck = { unavailable: true };
   });
 }
+probeWindow(dispatch);
 app.get("/health", async (req, res) => {
   await one("select 1");
   res.json({
     ok: true,
     receiverCheck,
+    maintenance: windowStatus(),
     receipt,
     smtp: !!smtp?.implicit.listening,
     starttls: !!smtp?.starttls.server.listening,

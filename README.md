@@ -84,3 +84,7 @@ To enable automatic shared SPF management for an already published record, an op
 6. Deliverability Tester checks the registered identity against its published domain DKIM key. Send test email submits one generated message through the normal queue. It may wait for DNS or an enabled exit. The Maileroo results URL grants access to third parties, so keep it private. A test may expose headers and report links to the provider.
 
 Run TEST_REPORTS=1 with DATABASE_URL pointing to a fresh loopback PostgreSQL database named reportfixture and run node --test tests/features.test.js. The signed bounce fixture also checks ordinary abuse mail. No live test message is required.
+
+### Single-controller maintenance window
+
+For a brief exit restart, set MAINTENANCE_UNTIL_MS to an absolute Unix deadline in milliseconds no more than ten minutes ahead and redeploy the single controller. Until expiry it rejects queue submission temporarily (SMTP 451, HTTP 503) and skips dispatch. Existing receiver callbacks continue. Check /health for a fresh maintenance check with idle, enabled and signed true before restarting an exit. Idle excludes queued, deferred, unknown and sending work. Recheck signed and abuse after restart. Remove the setting and redeploy. The deadline expires independently of redeployment and never changes exit authorization. An absent maintenance object means no hold.
