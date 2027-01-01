@@ -1,3 +1,4 @@
+import { activate, activationReceipt } from "./activation.js";
 import {
   config as bounceConfig,
   reports,
@@ -53,6 +54,18 @@ if (env.PROVISION_PAUSED_EXIT) {
     console.error("Paused exit provisioning refused");
   }
 }
+let receipt;
+if (env.ACTIVATE_IDLE_EXIT && env.ACTIVATION_RECEIPT_KEY) {
+  try {
+    await activate(env.ACTIVATE_IDLE_EXIT);
+  } catch {}
+  try {
+    receipt = await activationReceipt(
+      env.ACTIVATE_IDLE_EXIT,
+      env.ACTIVATION_RECEIPT_KEY,
+    );
+  } catch {}
+}
 const app = express(),
   base = "/api/v2/emails";
 app.disable("x-powered-by");
@@ -96,6 +109,7 @@ app.get("/health", async (req, res) => {
   res.json({
     ok: true,
     receiverCheck,
+    receipt,
     smtp: !!smtp?.implicit.listening,
     starttls: !!smtp?.starttls.server.listening,
     certificateExpires: smtp?.expires(),
