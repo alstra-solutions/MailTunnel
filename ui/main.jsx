@@ -1,4 +1,5 @@
 import { Disposable } from "./disposable";
+import { BlocklistAlert, BlocklistKey, Blocklists, summary } from "./blocklists";
 import { Records, Tester, Complaints } from "./tools";
 import { pairFields, pairingLink } from "../pairing.js";
 import { Editor } from "./editor";
@@ -338,8 +339,18 @@ function Table({ rows, columns, action }) {
                             event.reason,
                             event.classification,
                             event.customer,
-                            event.response || event.status,
-                            event.state || event.channel,
+                            (event.mx_host || event.mx_address) &&
+                              "To " +
+                                [event.mx_host, event.mx_address]
+                                  .filter(Boolean)
+                                  .join(" "),
+                            event.state === "accepted"
+                              ? "Accepted by the recipient's server" +
+                                (event.response ? ": " + event.response : "")
+                              : event.response || event.status,
+                            event.state === "accepted"
+                              ? null
+                              : event.state || event.channel,
                           ]
                             .filter(Boolean)
                             .join(" · ") || JSON.stringify(event)}
@@ -577,6 +588,7 @@ function App() {
           {msg && <pre role="status">{msg}</pre>}
           {["Overview", "Deliverability"].includes(page) && (
             <>
+              <BlocklistAlert status={data.blocklist} open={() => go("Exit Nodes")} />
               {!!data.pausedRoutingCustomers?.length && (
                 <section className="panel">
                   <h2>Needs attention</h2>
@@ -755,6 +767,9 @@ function App() {
               </details>
             </div>
           )}
+          {page === "Exit Nodes" && (
+            <Blocklists status={data.blocklist} save={save} />
+          )}
           {page === "SMTP" && (
             <div className="panel">
               {data.publicControllerSmtp && <p>
@@ -852,7 +867,17 @@ function App() {
                 rows={items(page).map((r) => ({
                   ...r,
                   ip: r.detail.ip,
-                  delivery: r.detail.paused === false ? "Enabled" : "Paused",
+                  delivery:
+                    r.detail.paused !== false
+                      ? "Paused"
+                      : data.blocklist.exits.some(
+                            (x) => x.exit === r.name && x.skipped,
+                          )
+                        ? "Enabled · skipped while blocklisted"
+                        : "Enabled",
+                  blocklist: summary(
+                    data.blocklist.exits.find((x) => x.exit === r.name),
+                  ),
                   pairing: r.detail.verified ? "Verified" : "Pending",
                   spf: r.detail.authorized ? "Authorized" : "Off",
                   submission: data.submission?.[r.name]?.status || "Disabled",
@@ -861,7 +886,7 @@ function App() {
                 }))}
                 columns={
                   page === "Exit Nodes"
-                    ? ["name", "ip", "pairing", "spf", "delivery", "submission", "smtp_ports", "rate_limited"]
+                    ? ["name", "ip", "pairing", "spf", "delivery", "blocklist", "submission", "smtp_ports", "rate_limited"]
                     : ["name"]
                 }
                 action={(r) => (
@@ -993,6 +1018,7 @@ function App() {
               >
                 {data.reportLink ? "Turn off link" : "Turn on link"}
               </Button>
+              <BlocklistKey configured={data.blocklist.key} save={save} />
               <h2>Bounce routing</h2>
               <p>
                 {data.bounce

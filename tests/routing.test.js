@@ -297,6 +297,7 @@ test(
     const routes = [{ host: "mx1.provider.example", address: "192.0.2.20" }];
     const options = {
       inspect: async () => [{ ok: true }],
+      blocklist: async () => ({ status: "clear", lists: [], references: [] }),
       network: async (node) =>
         node.name === "a.example.org" ? "AS20" : "AS30",
       resolve: async () => routes,

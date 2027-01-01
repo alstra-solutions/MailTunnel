@@ -54,6 +54,15 @@ import { scan } from "./mail.js";
 import { prepare, enqueue, tick, email, dispatch } from "./queue.js";
 import { health, exitRecords, spfPreview } from "./health.js";
 import { domain } from "./dns.js";
+import {
+  blocklistRecords,
+  blocklistStatus,
+  checkDue,
+  checkExit,
+  checkNow,
+  setOverride,
+} from "./blocklist.js";
+import { checkAddress } from "./spamhaus.js";
 import { hookSchema, notify } from "./hooks.js";
 retryPolicy();
 routingMaxAge();
@@ -300,6 +309,7 @@ app.get("/admin/data", async (req, res) => {
   ));
   res.json({
     submission,
+    blocklist: await blocklistStatus(),
     routingStats: await routingStats(),
     pausedRoutingCustomers: await pausedCustomers(),
     routingFallback: relay && { host: relay.host, port: relay.port, tls: relay.tls, user: relay.user },
@@ -350,7 +360,7 @@ app.get("/admin/data", async (req, res) => {
   });
 });
 app.get("/admin/dns", async (req, res) => {
-  const records = await health();
+  const records = [...(await health()), ...(await blocklistRecords())];
   for (const node of await list("Exit Nodes")) {
     if (!node.detail.submission) continue;
     const result = await submissionHealth(node);
@@ -399,6 +409,21 @@ app.post("/admin/routing", async (req, res) => {
   )
     return res.sendStatus(400);
   if (!(await updateRoute(provider, exit, action, block))) return res.sendStatus(404);
+  res.json({});
+});
+app.post("/admin/blocklist", async (req, res) => {
+  const { exit, action, confirm } = req.body;
+  if (
+    typeof exit !== "string" ||
+    !["check", "override", "enforce"].includes(action) ||
+    (action === "override" && confirm !== true)
+  )
+    return res.sendStatus(400);
+  const done =
+    action === "check"
+      ? await checkNow(exit)
+      : await setOverride(exit, action === "override");
+  if (!done) return res.sendStatus(404);
   res.json({});
 });
 app.post("/admin/routing/resume", async (req, res) => {
@@ -513,6 +538,21 @@ app.post("/admin/save", async (req, res) => {
       if (typeof req.body.enable !== "boolean") throw Error();
       await put("ReportLink", req.body.enable);
       return res.json({});
+    case "Spamhaus key": {
+      const { key } = req.body;
+      if (key === "") {
+        await q("delete from config where k='SpamhausKey'");
+        return res.json({ secret: "Key removed" });
+      }
+      if (typeof key !== "string" || !/^[a-z0-9]{26}$/i.test(key))
+        return res.json({ secret: "Not saved. A Spamhaus key has 26 letters and digits." });
+      // The documented test entry. Only a working key returns it.
+      const { status } = await checkAddress("127.0.0.2", { key });
+      if (status !== "listed")
+        return res.json({ secret: "Not saved. Spamhaus did not accept the key, or did not answer." });
+      await put("SpamhausKey", key);
+      return res.json({ secret: "Saved. Later checks use this key." });
+    }
     case "Exit submission": {
       if (typeof req.body.enable !== "boolean") throw Error();
       const changed = await one(
@@ -530,6 +570,7 @@ app.post("/admin/save", async (req, res) => {
       let detail = await find("Exit Nodes", name);
       if (!detail) throw Error();
       const previous = JSON.stringify(detail);
+      let notice = "Saved";
       if (kind === "Pause exit") detail.paused = true;
       else if (kind === "Revoke SPF") {
         detail.authorized = false;
@@ -569,6 +610,13 @@ app.post("/admin/save", async (req, res) => {
                 )
                   throw Error();
             }
+            const { listed, status } = await checkExit({ name, detail });
+            if (listed)
+              notice =
+                "Delivery enabled, but this exit is on a blocklist. It is skipped until a check shows it is not listed.";
+            else if (status === "unknown")
+              notice =
+                "Delivery enabled. The blocklist check gave no answer, so its status is unknown.";
             detail.paused = false;
           }
         }
@@ -582,7 +630,7 @@ app.post("/admin/save", async (req, res) => {
         secret:
           kind === "Verify exit"
             ? "Signature verified. No mail sent."
-            : "Saved",
+            : notice,
       });
     }
     case "Scan":
@@ -647,6 +695,7 @@ async function loop(fn, ms) {
 loop(disposable.daily, 3600000);
 loop(tick, 2000);
 loop(scan, 300000);
+loop(checkDue, 300000);
 loop(
   () =>
     q(

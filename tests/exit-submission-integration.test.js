@@ -243,6 +243,7 @@ test(
     const sent = [];
     const options = {
       inspect: async () => [{ ok: true }],
+      blocklist: async () => ({ status: "clear", lists: [], references: [] }),
       resolve: async () => [
         { host: "mx.recipient.example.net", address: "8.8.8.8" },
       ],

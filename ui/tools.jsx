@@ -59,7 +59,7 @@ export function Records({ records }) {
             <div key={label}>
               <h3>{label}</h3>
               {list.map((r, i) => {
-                const diagnostic = ["STARTTLS", "CNAME", "TLS"].includes(r.type);
+                const diagnostic = ["STARTTLS", "CNAME", "TLS", "DNSBL"].includes(r.type);
                 const options =
                   r.choices ||
                   (r.type === "MX"
@@ -77,7 +77,7 @@ export function Records({ records }) {
                 return (
                   <div key={i} className="panel">
                     <span className={"tag " + (r.ok ? "accepted" : "failed")}>
-                      {r.ok ? "Pass" : "Check"}
+                      {r.label || (r.ok ? "Pass" : "Check")}
                     </span>{" "}
                     <strong>
                       {r.scope} · {r.name}

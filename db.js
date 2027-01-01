@@ -69,6 +69,11 @@ create table if not exists routing_blocks(
 );
 alter table routing_blocks add column if not exists probe_after timestamptz;
 create table if not exists routing_networks(exit text primary key, ip text not null, network text not null, checked timestamptz not null default now());
+create table if not exists exit_blocklists(
+  exit text primary key, ip text not null, status text not null, listed boolean not null,
+  lists jsonb not null, refs jsonb not null, error text, checked timestamptz not null,
+  confirmed timestamptz, override timestamptz
+);
 create table if not exists routing_attempts(
   exit text not null, provider text, domain text not null, customer text, classification text not null,
   attempted timestamptz not null default now()

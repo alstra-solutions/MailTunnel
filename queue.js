@@ -17,6 +17,12 @@ import {
   reserveProbe,
   pausedCustomer,
 } from "./routing-store.js";
+import {
+  alertHeld,
+  checkExit,
+  skippedExits,
+  waiting as blocklistWait,
+} from "./blocklist.js";
 import { retryPolicy, routingMaxAge, routingRetryAt } from "./retry.js";
 import { enforceLimits } from "./limits.js";
 import { render, scheduled } from "./templates.js";
@@ -400,6 +406,8 @@ export async function outcome(id, result, node, route = {}) {
       ? result.response.replaceAll("\0", "").slice(0, 4096).toWellFormed()
       : undefined;
   const classification = classify({ ...result, response });
+  const text = (value) =>
+    typeof value === "string" ? value.slice(0, 255) : undefined;
   await routingTransaction(async (db) => {
     const {
       rows: [row],
@@ -442,6 +450,8 @@ export async function outcome(id, result, node, route = {}) {
       status,
       stage,
       response: response || result.network,
+      mx_host: text(result.host),
+      mx_address: text(result.address),
       classification,
       node,
       network: route.network,
@@ -498,6 +508,7 @@ export async function outcome(id, result, node, route = {}) {
         [row.recipient, status || "Unknown user"],
       );
   });
+  return classification;
 }
 
 export async function tick({
@@ -506,6 +517,7 @@ export async function tick({
   resolve = mx,
   network = detectedNetwork,
   relaySend = sendRelay,
+  blocklist,
 } = {}) {
   if (holding()) return;
   await q(
@@ -572,6 +584,25 @@ export async function tick({
     (n) =>
       n.detail.paused === false && n.detail.verified && n.detail.authorized,
   );
+  const skipped = await skippedExits(nodes, blocklist);
+  const usable = nodes.filter(({ name }) => !skipped.has(name));
+  // A pin only saves the recipient's server a repeat greeting or wait, except
+  // after a lost reply, where another exit could deliver the message twice.
+  if (
+    skipped.has(row.pinned_exit) &&
+    row.pin_reason !== "LOST_AFTER_DATA" &&
+    usable.length
+  ) {
+    await q(
+      "update deliveries set pinned_exit=null,pinned_ip=null,pin_reason=null where id=$1 and state in ('queued','deferred')",
+      [row.id],
+    );
+    Object.assign(row, {
+      pinned_exit: null,
+      pinned_ip: null,
+      pin_reason: null,
+    });
+  }
   const recipientDomain = row.recipient.split("@")[1];
   let routes;
   try {
@@ -581,7 +612,7 @@ export async function tick({
   }
   const routing = await providerFor(recipientDomain, routes);
   const checked = await Promise.all(
-    nodes.map(async (node) => ({
+    usable.map(async (node) => ({
       ...node,
       network: await network(node),
       healthy: (await inspect(sender, node)).every((record) => record.ok),
@@ -593,7 +624,7 @@ export async function tick({
   const wantsRelay =
     choice.fallback ||
     row.pinned_exit === fallbackName ||
-    (!nodes.length && !row.pinned_exit);
+    (!usable.length && !row.pinned_exit);
   let relay = wantsRelay ? await get("RoutingFallback") : null;
   const relayIdentity =
     relay &&
@@ -604,6 +635,10 @@ export async function tick({
     row.pinned_ip !== relayIdentity
   )
     relay = null;
+  if (!choice.node && !relay && nodes.length && !usable.length) {
+    await hold(blocklistWait);
+    return alertHeld();
+  }
   if (!choice.node && !relay)
     return hold(
       wantsRelay
@@ -656,6 +691,7 @@ export async function tick({
        and ($7 or (
          not exists(select from routing_exits where provider=$9 and exit=$3 and
            (mode='exclude' or cooldown>now() or rate_until>now()))
+         and not exists(select from exit_blocklists where exit=$3 and ip=$4 and listed and override is null)
          and not exists(select from routing_blocks where target in ('exit:'||$3,'network:'||$10)
            and greatest(cooldown,probe_after)>now() and
            (scope='global' or (scope='provider' and value=$9) or (scope='domain' and value=$11)))))
@@ -694,11 +730,13 @@ export async function tick({
         : row.sender,
     to: row.recipient,
   }).catch(() => ({ state: "unknown" }));
-  await outcome(row.id, result, node.name, {
+  const classification = await outcome(row.id, result, node.name, {
     provider: routing.provider,
     reason,
     network: node.network,
     relay: !!relay,
     pinIdentity: relay ? relayIdentity : node.detail.ip,
   });
+  if (!relay && ["IP_BLOCK", "NETWORK_BLOCK"].includes(classification))
+    await checkExit(node, blocklist);
 }

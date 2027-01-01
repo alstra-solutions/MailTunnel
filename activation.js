@@ -7,13 +7,14 @@ import { config, receivers, checkListener } from "./bounce.js";
 import { health, spfPreview } from "./health.js";
 import { authorized } from "./managed.js";
 import { dispatch } from "./queue.js";
+import { checkExit } from "./blocklist.js";
 
 // Every eligible bounce receiver is probed, not only the exit being activated,
 // because each one is published in the bounce MX. Network access is injectable.
 export async function preflight(
   node,
   sender,
-  { send = dispatch, probe = checkListener, resolve = lookup } = {},
+  { send = dispatch, probe = checkListener, resolve = lookup, listing = checkExit } = {},
 ) {
   const checks = {};
   const failed = [];
@@ -44,6 +45,11 @@ export async function preflight(
       ...records.filter((r) => !r.ok).map((r) => r.scope + " " + r.type),
     );
   }
+  // Unattended, so an unknown result is refused as well as a listing.
+  checks.blocklist = ["clear", "policy"].includes(
+    (await listing(node)).status,
+  );
+  if (!checks.blocklist) failed.push("Blocklist " + node.name);
   checks.failed = failed;
   return checks;
 }

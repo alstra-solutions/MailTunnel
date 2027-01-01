@@ -70,8 +70,15 @@ function fixture(t, count) {
     };
   };
   const resolve = async (name, type) => dns[name + " " + type] || [];
-  const run = () => preflight(exits[0], sender, { send, probe, resolve });
-  return { exits, dns, unsigned, plaintext, probed, run };
+  const listing = { status: "clear" };
+  const run = () =>
+    preflight(exits[0], sender, {
+      send,
+      probe,
+      resolve,
+      listing: async () => listing,
+    });
+  return { listing, exits, dns, unsigned, plaintext, probed, run };
 }
 const passes = (checks) =>
   checks.failed.length === 0 &&
@@ -116,4 +123,17 @@ test("preflight refuses an unknown MX host and an exit outside the receiver pool
   f.dns[bounce + " MX"].pop();
   f.exits[0].detail.verified = false;
   assert.equal((await f.run()).listener, false);
+});
+
+test("preflight needs a confirmed answer that the exit is not blocklisted", async (t) => {
+  const f = fixture(t, 1);
+  for (const [status, ok] of [
+    ["clear", true],
+    ["policy", true],
+    ["listed", false],
+    ["unknown", false],
+  ]) {
+    f.listing.status = status;
+    assert.equal(passes(await f.run()), ok, status);
+  }
 });

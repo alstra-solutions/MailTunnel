@@ -45,6 +45,22 @@ MX acceptance does not confirm inbox placement. Tracking is optional and suscept
 
 Routing groups recipients by MX infrastructure and shows scoped cooldowns, exit weights, and overrides. Activity preserves SMTP responses and route decisions. Settings supports automatic exit ASN lookup with an optional network override, plus a TLS-verified fallback SMTP relay. The dashboard holds a sending credential after blocks on three exits in 24 hours and lets an administrator resume it. Webhooks can opt in to `routing_customer_paused`.
 
+## Blocklists
+
+MailTunnel checks each exit address in Spamhaus ZEN every hour, before delivery is enabled, before an exit's first delivery after an upgrade or address change, and after a recipient refuses the address or its network. Exit Nodes and DNS Health show the list, reference, last check time and who can request removal.
+
+- SBL, CSS, XBL, DROP and BCL count as listed. The exit is skipped for every recipient until a later check shows it is not listed. SMTP submission and bounce intake through it continue.
+- PBL is a policy list. It is shown but does not stop delivery.
+- Spamhaus error codes (127.255.255.x), timeouts and unexpected answers show as Unknown, never as listed or clear. After a failed check, an exit last confirmed as listed stays skipped and other exits keep delivering. Failed checks are repeated after ten minutes. Each check first confirms that the list returns its documented test entry.
+- If every enabled exit is listed, mail waits on the normal retry schedule, or uses the fallback relay if one is set. The dashboard shows an alert. Webhooks can opt in to `exit_blocklisted` and `delivery_held_blocklist`.
+- Deliver anyway on an exit overrides the skip for the current listing. It ends when that listing clears.
+
+Spamhaus refuses queries through public resolvers. The controller finds the zone's name servers over its encrypted resolvers, then asks those servers directly, so allow outbound UDP and TCP 53. Names and results in these queries are not encrypted. Spamhaus allows this free of charge for small, non-commercial use from an identifiable network. See its [fair use policy](https://www.spamhaus.org/organization/dnsblusage/). For other use, or if checks stay Unknown, save a Data Query Service key under Settings. It is stored in the controller database and never shown again. Other blocklists are recognized only from a recipient's refusal text, which starts a temporary cooldown.
+
+Activity records the mail server name and address for each attempt when the exit reports them. Older exits omit them.
+
+Run `TEST_BLOCKLIST=1 node --test tests/blocklist.test.js` with DATABASE_URL pointing to an empty loopback PostgreSQL database named blocklistfixture.
+
 ## Tests
 
 Use Node 24+, npm ci, npm run build and npm test. For integration use only a disposable PostgreSQL database with no exits, a local service with the same ORIGIN and DATABASE_URL as the tests and a disposable certificate. TEST_QUEUE=1 enables API, TLS, STARTTLS, suppression and scope tests. TEST_SMTP_PORT and TEST_STARTTLS_PORT default to 2466 and 2587. Public MX lookups occur. Never connect this fixture to a production exit.

@@ -126,6 +126,7 @@ test(
     );
     await q("update deliveries set next_check=null where id=$1", [row.id]);
     let fixture = {
+      blocklist: async () => ({ status: "clear", lists: [], references: [] }),
       inspect: async () => [{ ok: true }],
       send: async (target, job) => {
         assert.equal(target.name, host);
