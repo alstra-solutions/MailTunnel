@@ -36,10 +36,10 @@ export async function exitRecords(node, resolve = lookup) {
   }
   return records;
 }
-export async function spfPreview(name, ips) {
+export async function spfPreview(name, ips, resolve = lookup) {
   let actual = [];
   try {
-    const get = (n, t) => lookup(n, t, true);
+    const get = (n, t) => resolve(n, t, true);
     actual = await get(name, "TXT").catch((e) => {
       if (e.message === "NXDOMAIN") return [];
       throw e;
@@ -85,7 +85,7 @@ export async function spfPreview(name, ips) {
     };
   }
 }
-export async function health(sender, node) {
+export async function health(sender, node, resolve = lookup) {
   let records = [];
   async function check(
     scope,
@@ -97,7 +97,7 @@ export async function health(sender, node) {
     let actual = [],
       ok = false;
     try {
-      actual = await lookup(name, type, name === shared);
+      actual = await resolve(name, type, name === shared);
       ok = test(actual);
     } catch {}
     records.push({ scope, name, type, value, actual, ok });
@@ -121,7 +121,7 @@ export async function health(sender, node) {
     );
   }
   for (let item of node ? [node] : await list("Exit Nodes"))
-    records.push(...(await exitRecords(item)));
+    records.push(...(await exitRecords(item, resolve)));
   let domains = sender
     ? [{ name: sender, detail: await find("Domains", sender) }]
     : await list("Domains");
@@ -133,13 +133,17 @@ export async function health(sender, node) {
     if (cfg.shared && !envelopes.length) envelopes.push(cfg.shared);
     const targets = await receivers(cfg);
     for (const name of envelopes) {
-      records.push(...(await bounceRecords(name, targets)));
+      records.push(...(await bounceRecords(name, targets, resolve)));
     }
   }
-  for (let name of envelopes) records.push(await spfPreview(name, ips));
+  for (let name of envelopes)
+    records.push(await spfPreview(name, ips, resolve));
   for (let { name, detail } of domains) {
     if (!sender && !node && !envelopes.includes(name))
-      records.push({ ...(await spfPreview(name, ips)), scope: "Sender SPF" });
+      records.push({
+        ...(await spfPreview(name, ips, resolve)),
+        scope: "Sender SPF",
+      });
     await check(
       "Sender",
       "mt._domainkey." + name,

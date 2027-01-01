@@ -2,14 +2,21 @@ import { publicEncrypt } from "node:crypto";
 import { pool, hash, one, find, list, get } from "./db.js";
 import { pairingLink } from "./pairing.js";
 import { verifyExit, newExit } from "./provision.js";
-import { domain } from "./dns.js";
+import { domain, lookup } from "./dns.js";
 import { config, receivers, checkListener } from "./bounce.js";
 import { health, spfPreview } from "./health.js";
 import { authorized } from "./managed.js";
 import { dispatch } from "./queue.js";
 
-async function preflight(node, sender) {
+// Every eligible bounce receiver is probed, not only the exit being activated,
+// because each one is published in the bounce MX. Network access is injectable.
+export async function preflight(
+  node,
+  sender,
+  { send = dispatch, probe = checkListener, resolve = lookup } = {},
+) {
   const checks = {};
+  const failed = [];
   const cfg = config();
   checks.mode = cfg?.mode === "aligned";
   checks.admin = !!(await get("admin"));
@@ -18,23 +25,29 @@ async function preflight(node, sender) {
   );
   const domains = await list("Domains");
   checks.domains = domains.length === 1 && domains[0].name === sender;
-  checks.signature = await verifyExit(node.name, node.detail).then(
+  checks.signature = await verifyExit(node.name, node.detail, send).then(
     () => true,
     () => false,
   );
   const nodes = cfg ? await receivers(cfg) : [];
+  const probes = await Promise.all(
+    nodes.map((n) => probe(n, send).catch(() => null)),
+  );
+  const unready = nodes.filter(
+    (n, i) => probes[i]?.signed !== true || probes[i].starttls !== "verified",
+  );
   checks.listener =
-    nodes.length === 1 &&
-    nodes[0].name === node.name &&
-    (await checkListener(node, dispatch)).starttls === "verified";
-  checks.senderSPF = (await spfPreview(sender, await authorized())).ok;
+    nodes.some((n) => n.name === node.name) && unready.length === 0;
+  failed.push(...unready.map((n) => "Listener " + n.name));
+  checks.senderSPF = (await spfPreview(sender, await authorized(), resolve)).ok;
   if (checks.domains) {
-    const records = await health(sender, node);
+    const records = await health(sender, node, resolve);
     checks.dns = records.length > 0 && records.every((r) => r.ok);
-    checks.failed = records
-      .filter((r) => !r.ok)
-      .map((r) => r.scope + " " + r.type);
+    failed.push(
+      ...records.filter((r) => !r.ok).map((r) => r.scope + " " + r.type),
+    );
   }
+  checks.failed = failed;
   return checks;
 }
 

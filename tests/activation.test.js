@@ -7,7 +7,8 @@ test(
     const url = new URL(process.env.DATABASE_URL);
     assert.equal(url.hostname, "127.0.0.1");
     assert.equal(url.pathname, "/enabletest");
-    const { pool, q, init, find, add, random } = await import("../db.js");
+    const { pool, q, init, find, add, get, hash, random } =
+      await import("../db.js");
     const { activate } = await import("../activation.js");
     t.after(() => pool.end());
     await init();
@@ -61,5 +62,27 @@ test(
     );
     await activate(v, ok);
     assert.equal((await find("Exit Nodes", name)).paused, true);
+    // Other exits stay untouched, whether already enabled or still paused.
+    const others = { "exit2.example.org": false, "exit3.example.org": true };
+    for (const [other, paused] of Object.entries(others)) {
+      await add("Exit Nodes", other, {
+        ip: "8.8.4.4",
+        paused,
+        verified: true,
+        authorized: true,
+      });
+      const next = instruction();
+      assert.equal(await activate(next, ok), "enabled");
+      assert.equal(
+        (await get("activation-" + hash(next.split("/")[0]))).result,
+        "enabled",
+      );
+      assert.equal((await find("Exit Nodes", name)).paused, false);
+      assert.equal((await find("Exit Nodes", other)).paused, paused);
+      await q(
+        "update resources set detail=detail||'{\"paused\":true}' where name=$1",
+        [name],
+      );
+    }
   },
 );
