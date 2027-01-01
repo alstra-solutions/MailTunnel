@@ -5,9 +5,12 @@ services:
     ports:
       - "${SUBMISSION_PORT:-465}:2465"
       - "2465:2465"
+      - "587:2587"
+      - "2525:2587"
     environment:
       ORIGIN: ${ORIGIN:?}
       SMTP_HOST: ${SMTP_HOST:?}
+      SMTP_ACME: ${SMTP_ACME:-false}
       SMTP_PEM: ${SMTP_PEM:?}
       PUBLIC_IP: ${PUBLIC_IP:?}
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@db/postgres

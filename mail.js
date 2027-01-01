@@ -5,18 +5,22 @@ import nodemailer from "nodemailer";
 import { find, hash, get, one, suppress, smtpHost } from "./db.js";
 import { prepare, enqueue } from "./queue.js";
 import { lookup, safe, domain } from "./dns.js";
-export function submission(pem) {
+export function submission(pem, secure = true) {
   let server = new SMTPServer({
     name: smtpHost,
-    secure: true,
+    secure,
+    minVersion: "TLSv1.2",
+    hideENHANCEDSTATUSCODES: false,
+    allowInsecureAuth: false,
     key: pem,
     cert: pem,
-    size: 14e6,
+    size: 24e6,
     logger: false,
     disableReverseLookup: true,
-    disabledCommands: ["STARTTLS"],
+    disabledCommands: secure ? ["STARTTLS"] : [],
     authMethods: ["PLAIN", "LOGIN"],
     onAuth(auth, session, cb) {
+      if (!session.secure) return cb(Error("TLS required"));
       find("SMTP", auth.username)
         .then((d) =>
           d?.hash === hash(auth.password)
@@ -52,6 +56,14 @@ export function submission(pem) {
               typeof v === "string"
             )
               headers[k] = v;
+          let credential = await find("SMTP", s.user);
+          if (
+            !credential ||
+            (credential.domain &&
+              credential.domain !==
+                s.envelope.mailFrom.address.split("@")[1].toLowerCase())
+          )
+            throw Error();
           let job = await prepare(
             {
               from: m.from.value[0],
@@ -139,19 +151,19 @@ async function connection(host, user, pass) {
     logger: false,
   };
 }
-export async function scan(test = false) {
+export async function scan(test = false, connect = connection) {
   let m = await get("Mailbox");
   if (!m) return;
   if (test && m.smtp)
     await nodemailer
       .createTransport({
-        ...(await connection(m.smtp, m.smtpUser, m.smtpPassword)),
         port: 465,
+        ...(await connect(m.smtp, m.smtpUser, m.smtpPassword)),
       })
       .verify();
   let client = new ImapFlow({
-    ...(await connection(m.imap, m.user, m.password)),
     port: 993,
+    ...(await connect(m.imap, m.user, m.password)),
   });
   client.on("error", () => {});
   await client.connect();

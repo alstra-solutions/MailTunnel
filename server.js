@@ -19,7 +19,8 @@ import {
   smtpHost,
 } from "./db.js";
 import { auth } from "./auth.js";
-import { submission, scan } from "./mail.js";
+import { startMail } from "./certificates.js";
+import { scan } from "./mail.js";
 import { prepare, enqueue, tick, email, dispatch } from "./queue.js";
 import { health, flatten } from "./health.js";
 import { domain, safe } from "./dns.js";
@@ -39,9 +40,14 @@ app.use((req, res, next) => {
 });
 app.get("/health", async (req, res) => {
   await one("select 1");
-  res.json({ ok: true, smtp: !!smtp?.server?.listening });
+  res.json({
+    ok: true,
+    smtp: !!smtp?.implicit.listening,
+    starttls: !!smtp?.starttls.server.listening,
+    certificateExpires: smtp?.expires(),
+  });
 });
-app.use(express.json({ limit: "15mb" }));
+app.use(express.json({ limit: "26mb" }));
 auth(app);
 import { account } from "./account.js";
 account(app);
@@ -82,7 +88,7 @@ app.use(
         "",
     );
     let result = await one(
-      "select name from resources where kind='API Keys' and detail->>'hash'=$1",
+      "select name,detail from resources where kind='API Keys' and detail->>'hash'=$1",
       [key],
     );
     if (!result)
@@ -90,6 +96,7 @@ app.use(
         .status(401)
         .json({ success: false, message: "Unauthorized", data: null });
     req.owner = key;
+    req.scope = result.detail.domain;
     next();
   },
 );
@@ -107,7 +114,8 @@ app.post([base, base + "/bulk", base + "/template"], async (req, res) => {
   let bytes = 0;
   for (let item of batch) {
     let job = await prepare({ ...req.body, ...item }, req.owner);
-    if ((bytes += JSON.stringify(job.body).length) > 20e6) throw Error();
+    if (req.scope && job.sender.split("@")[1] !== req.scope) throw Error();
+    if ((bytes += JSON.stringify(job.body).length) > 26e6) throw Error();
     jobs.push(job);
   }
   await enqueue(jobs);
@@ -288,8 +296,7 @@ app.use((e, req, res, next) =>
 );
 let smtp;
 if (env.SMTP_PEM) {
-  smtp = submission(Buffer.from(env.SMTP_PEM, "base64"));
-  smtp.listen(Number(env.SMTP_PORT || 2465));
+  smtp = await startMail();
 }
 app.listen(Number(env.PORT || 3000), "0.0.0.0");
 async function loop(fn, ms) {

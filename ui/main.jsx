@@ -481,7 +481,8 @@ function App() {
           )}
           {page === "SMTP" && (
             <pre>
-              {smtpHost} · 465 / 2465 · Implicit TLS · LOGIN / PLAIN · Listmonk
+              {smtpHost} · 465 / 2465 · Implicit TLS (443 with configured SNI
+              proxy) · 587 / 2525 STARTTLS · LOGIN / PLAIN · Listmonk
             </pre>
           )}
           {page === "API Keys" && (
