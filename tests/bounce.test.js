@@ -5,7 +5,7 @@ import { createServer } from "node:https";
 import express from "express";
 import nodemailer from "nodemailer";
 process.env.ORIGIN ||= "https://controller.example.org";
-const { config, bounceDomain, reports, returnPath } =
+const { config, bounceDomain, reports, returnPath, checkListener } =
   await import("../bounce.js");
 const { bounceRecords } = await import("../health.js");
 test("aligned by default, shared and legacy modes, parking and wildcard MX checks", async () => {
@@ -95,6 +95,22 @@ test(
       port: web,
     }));
     const smtp = await bind(receiver(host, pem, submit));
+    const probe = await checkListener(
+      { name: host, detail: { ip: local } },
+      async () => ({ ready: true }),
+      { port: smtp },
+    );
+    assert.deepEqual(probe, { signed: true, starttls: "verified" });
+    assert.equal(
+      (
+        await checkListener(
+          { name: "wrong.example.org", detail: { ip: local } },
+          async () => ({ ready: true }),
+          { port: smtp },
+        )
+      ).starttls === "verified",
+      false,
+    );
     let path = returnPath("example.org", config({})),
       id = random(),
       ref = random(12);

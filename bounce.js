@@ -1,5 +1,6 @@
+import nodemailer from "nodemailer";
 import { domain } from "./dns.js";
-import { env, find, one, hash, random, list } from "./db.js";
+import { env, find, one, hash, random, list, host } from "./db.js";
 import { simpleParser } from "mailparser";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
@@ -173,4 +174,45 @@ export async function receivers(cfg) {
     (n) =>
       n.detail.verified && (!cfg.exits.length || cfg.exits.includes(n.name)),
   );
+}
+
+// Verify negotiates STARTTLS and quits without a sender, credentials or DATA.
+export async function checkListener(node, dispatch, options = {}) {
+  const signed =
+    (await dispatch(node, { bounceReady: true }).catch(() => null))?.ready ===
+    true;
+  if (!signed) return { signed, starttls: "skipped" };
+  const transport = nodemailer.createTransport({
+    host: node.detail.ip,
+    port: 25,
+    secure: false,
+    requireTLS: true,
+    name: host,
+    tls: {
+      servername: node.name,
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    },
+    connectionTimeout: 6000,
+    greetingTimeout: 5000,
+    socketTimeout: 5000,
+    logger: false,
+    debug: false,
+    ...options,
+  });
+  try {
+    await transport.verify();
+    return { signed, starttls: "verified" };
+  } catch (error) {
+    return {
+      signed,
+      starttls: ["ETIMEDOUT", "ECONNECTION", "ESOCKET", "ETLS"].includes(
+        error.code,
+      )
+        ? error.code
+        : "unavailable",
+    };
+  } finally {
+    transport.close();
+  }
 }

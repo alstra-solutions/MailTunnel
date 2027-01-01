@@ -1,4 +1,9 @@
-import { config as bounceConfig, reports, receivers } from "./bounce.js";
+import {
+  config as bounceConfig,
+  reports,
+  receivers,
+  checkListener,
+} from "./bounce.js";
 import { newExit, verifyExit, provision, authorizeExit } from "./provision.js";
 import { emptySPF, sharedValue } from "./spf.js";
 import { retryPolicy, submissionError } from "./retry.js";
@@ -62,10 +67,35 @@ app.use((req, res, next) => {
   next();
 });
 app.get("/.well-known/mailtunnel-controller.pub", publicController);
+let receiverCheck;
+if (env.CHECK_PAUSED_RECEIVERS === "true" && bounceConfig()) {
+  receiverCheck = { pending: true };
+  (async () => {
+    const nodes = await receivers(bounceConfig());
+    if (
+      !nodes.length ||
+      !nodes.every(
+        (n) => n.detail.paused === true && n.detail.authorized === true,
+      )
+    )
+      throw Error();
+    const results = await Promise.all(
+      nodes.map((n) => checkListener(n, dispatch)),
+    );
+    receiverCheck = {
+      signed: results.every((r) => r.signed),
+      starttls:
+        results.find((r) => r.starttls !== "verified")?.starttls || "verified",
+    };
+  })().catch(() => {
+    receiverCheck = { unavailable: true };
+  });
+}
 app.get("/health", async (req, res) => {
   await one("select 1");
   res.json({
     ok: true,
+    receiverCheck,
     smtp: !!smtp?.implicit.listening,
     starttls: !!smtp?.starttls.server.listening,
     certificateExpires: smtp?.expires(),
@@ -233,17 +263,19 @@ app.get("/admin/dns", async (req, res) => {
   const cfg = bounceConfig();
   if (cfg)
     for (const receiver of await receivers(cfg)) {
-      const ok =
-        (await dispatch(receiver, { bounceReady: true }).catch(() => null))
-          ?.ready === true;
+      const probe = await checkListener(receiver, dispatch);
+      const ok = probe.signed && probe.starttls === "verified";
       records.push({
         scope: "Signed listener check",
         name: receiver.name,
         type: "STARTTLS",
         ok,
         value:
-          "Verify TCP 25 externally too. A running listener does not prove firewall reachability.",
-        actual: [ok ? "Listener running" : "Unavailable"],
+          "Signed readiness and a certificate-verified STARTTLS handshake from this controller. Check external ingress separately if outbound TCP 25 is filtered.",
+        actual: [
+          probe.signed ? "Signed listener ready" : "Listener unavailable",
+          probe.starttls,
+        ],
       });
     }
   res.json(records);
@@ -359,7 +391,10 @@ app.post("/admin/save", async (req, res) => {
               const domains = await list("Domains");
               if (!nodes.length || !domains.length) throw Error();
               for (const receiver of nodes)
-                if (!(await dispatch(receiver, { bounceReady: true })).ready)
+                if (
+                  (await checkListener(receiver, dispatch)).starttls !==
+                  "verified"
+                )
                   throw Error();
               for (const sender of domains)
                 if (
