@@ -4,7 +4,7 @@ import { pausedCustomers, resumeCustomer, routingRows, routingStats, updateRoute
 import * as disposable from "./disposable.js";
 import { probeWindow, windowStatus } from "./maintenance.js";
 import { activate, activationReceipt } from "./activation.js";
-import { publicReports, reviewSQL, review } from "./complaints.js";
+import { publicReports, reportLink, reviewSQL, review } from "./complaints.js";
 import { verified, sample } from "./tester.js";
 import { zones } from "./health.js";
 import {
@@ -335,6 +335,7 @@ app.get("/admin/data", async (req, res) => {
     shared,
     sharedPolicy: sharedValue(await authorized()),
     emptySPF,
+    reportLink: await reportLink(),
     managedReady: configured(),
     managedEnabled: !!(await get("managedSPF")),
     bounce: bounceConfig(),
@@ -508,6 +509,10 @@ app.post("/admin/save", async (req, res) => {
       } else await put("managedSPF", false);
       return res.json({});
     }
+    case "Report link":
+      if (typeof req.body.enable !== "boolean") throw Error();
+      await put("ReportLink", req.body.enable);
+      return res.json({});
     case "Exit submission": {
       if (typeof req.body.enable !== "boolean") throw Error();
       const changed = await one(

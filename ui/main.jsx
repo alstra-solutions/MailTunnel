@@ -972,6 +972,27 @@ function App() {
           )}
           {page === "Settings" && (
             <>
+              <h2>Report abuse link</h2>
+              <p>
+                {data.reportLink
+                  ? "On · MailTunnel adds a “Report abuse” link to the end of every message."
+                  : "Off · MailTunnel adds no “Report abuse” link to messages."}
+              </p>
+              <p>
+                Turning it off removes only that link from the message text.
+                Abuse headers, which carry the same report address, the abuse
+                mailbox, feedback reports, links in mail already sent and
+                Complaints keep working. The setting is read when a message is
+                sent, so a change also applies to queued and scheduled mail and
+                to retries.
+              </p>
+              <Button
+                onClick={() =>
+                  save({ kind: "Report link", enable: !data.reportLink })
+                }
+              >
+                {data.reportLink ? "Turn off link" : "Turn on link"}
+              </Button>
               <h2>Bounce routing</h2>
               <p>
                 {data.bounce

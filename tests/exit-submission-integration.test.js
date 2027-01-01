@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { readFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer, request } from "node:https";
+import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import tls from "node:tls";
 import dns from "dns-packet";
 import express from "express";
+import { dkimVerify } from "mailauth";
+import { simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 
 test(
@@ -23,12 +27,13 @@ test(
     const { gateway } = await import("../../MailTunnel-Exit/server.js");
     const { submissionBridge, submissionListener } =
       await import("../../MailTunnel-Exit/submission.js");
-    const { add, find, get, hash, init, one, pool, q } =
+    const { add, find, get, hash, init, one, pool, put, q } =
       await import("../db.js");
     const { exitIntake, exitSubmissionRoute } =
       await import("../exit-submission.js");
     const { submission } = await import("../mail.js");
-    const { dispatch } = await import("../queue.js");
+    const { dispatch, enqueue, prepare, tick } = await import("../queue.js");
+    const { publicReports } = await import("../complaints.js");
     const pem = readFileSync(process.env.TEST_EXIT_SUBMISSION_PEM);
     const ca = readFileSync(process.env.NODE_EXTRA_CA_CERTS);
     const exitHost = "exit.example.net";
@@ -216,6 +221,115 @@ test(
       auth: { user: "fixture", pass: "fixture-password" },
     });
     t.after(() => direct.close());
+
+    // API, direct SMTP and exit mail is queued before the setting changes.
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    });
+    await q(
+      "update resources set detail=detail||$1 where kind='Domains' and name='example.net'",
+      [{ private: privateKey.export({ format: "pem", type: "pkcs8" }) }],
+    );
+    await q(
+      `update resources set detail=detail||'{"paused":false,"authorized":true}' where name=$1`,
+      [exitHost],
+    );
+    await q("update deliveries set due=now()+interval '1 day'");
+    const bounceMode = process.env.BOUNCE_MODE;
+    process.env.BOUNCE_MODE = "mailbox";
+    const reportApp = express();
+    publicReports(reportApp);
+    const reportPort = await listen(createHttpServer(reportApp));
+    const sent = [];
+    const options = {
+      inspect: async () => [{ ok: true }],
+      resolve: async () => [
+        { host: "mx.recipient.example.net", address: "8.8.8.8" },
+      ],
+      network: async () => "AS1",
+      send: async (node, job) => {
+        sent.push(job.raw);
+        return { state: "accepted", code: 250 };
+      },
+    };
+    const linked = {
+      from: "news@example.net",
+      to: "visible@recipient.example.net",
+      subject: "Report link",
+      text: "Plain",
+      html: "<p>HTML</p>",
+    };
+    for (const setting of [undefined, false, true]) {
+      await q("delete from config where k='ReportLink'");
+      sent.length = 0;
+      const refs = [];
+      for (const transport of [client, direct])
+        refs.push(
+          (await transport.sendMail(linked)).response.split(" ").at(-1),
+        );
+      const job = await prepare(
+        {
+          from: { address: linked.from },
+          to: { address: linked.to },
+          subject: linked.subject,
+          plain: linked.text,
+          html: linked.html,
+        },
+        "fixture-api",
+      );
+      await enqueue([job]);
+      refs.push(job.ref);
+      if (setting !== undefined) await put("ReportLink", setting);
+      for (const _ of refs) await tick(options);
+      assert.equal(sent.length, 3);
+      for (const raw of sent) {
+        const source = Buffer.from(raw, "base64");
+        const mail = await simpleParser(source);
+        const url = mail.headers.get("x-report-abuse");
+        assert.match(url, /\/report#[a-f0-9]{48}$/);
+        assert.equal(mail.text.includes(url), setting !== false);
+        assert.equal(mail.html.includes(url), setting !== false);
+        assert.equal(
+          (
+            await dkimVerify(source, {
+              resolver: async () => [
+                [
+                  "v=DKIM1; k=rsa; p=" +
+                    publicKey
+                      .export({ format: "der", type: "spki" })
+                      .toString("base64"),
+                ],
+              ],
+            })
+          ).results[0].status.result,
+          "pass",
+        );
+        // Links from either state are accepted whatever the setting is now.
+        await put("ReportLink", setting === false);
+        const answer = await fetch(`http://127.0.0.1:${reportPort}/report`, {
+          method: "POST",
+          headers: {
+            origin: process.env.ORIGIN,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ token: url.split("#")[1], confirm: true }),
+        });
+        assert.equal(answer.status, 204);
+      }
+      assert.equal(
+        (
+          await one(
+            "select count(*)::int as count from complaints join deliveries d on d.id=delivery where ref=any($1)",
+            [refs],
+          )
+        ).count,
+        3,
+      );
+      await q("delete from deliveries where ref=any($1)", [refs]);
+      await q("delete from messages where ref=any($1)", [refs]);
+    }
+    if (bounceMode === undefined) delete process.env.BOUNCE_MODE;
+    else process.env.BOUNCE_MODE = bounceMode;
     const single = { ...message, cc: undefined, bcc: undefined };
     for (const [change, responseCode, reason] of [
       [

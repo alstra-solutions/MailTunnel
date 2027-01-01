@@ -5,7 +5,7 @@ import { customHeaders, outgoingHeaders } from "./headers.js";
 import { domainVerified } from "./senders.js";
 import { Refusal } from "./refusal.js";
 import { holding } from "./maintenance.js";
-import { annotate } from "./complaints.js";
+import { annotate, reportLink } from "./complaints.js";
 import { hash } from "./db.js";
 import { config as bounceConfig, returnPath, receivers } from "./bounce.js";
 import { classify, retryTransition, selectRoute } from "./routing.js";
@@ -348,7 +348,13 @@ export async function compose(row, dkim, report) {
       '">';
   }
   if (report) {
-    annotate(body, report.token, report.contact, dkim.domainName);
+    annotate(
+      body,
+      report.token,
+      report.contact,
+      dkim.domainName,
+      report.link,
+    );
     dkim = {
       ...dkim,
       headerFieldNames:
@@ -611,7 +617,8 @@ export async function tick({
     ? { name: fallbackName, detail: {}, network: null }
     : choice.node;
   const reason = relay ? "Fallback relay" : choice.reason;
-  const report = { token: random(24) };
+  // Read for every attempt, so queued mail and retries follow the current setting.
+  const report = { token: random(24), link: await reportLink() };
   let mailbox = (await get("Mailbox"))?.address;
   const cfg = bounceConfig();
   let path;

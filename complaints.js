@@ -2,15 +2,19 @@ import { hasHeader } from "./headers.js";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
 import { simpleParser } from "mailparser";
-import { one, q, hash, origin, random } from "./db.js";
+import { get, one, q, hash, origin, random } from "./db.js";
 
 export const reviewSQL = `select c.id,c.received,c.channel,c.category,c.resolution,c.reviewed,m.sender,d.ref,
 case when d.id is not null then '•••@'||split_part(d.recipient,'@',2) end as destination
 from complaints c left join deliveries d on d.id=c.delivery left join messages m using(ref) order by received desc`;
 
-export function annotate(body, token, contact, domain) {
+// The setting is absent until an administrator changes it, which means on.
+export const reportLink = async () => (await get("ReportLink")) !== false;
+
+export function annotate(body, token, contact, domain, link = true) {
   const url = origin + "/report#" + token;
-  // A sender's own abuse headers are kept. The footer link is always added.
+  // A sender's own abuse headers are kept. The footer link is
+  // optional, the headers are not.
   const own = (name) => hasHeader(body, name);
   const headers = { ...body.headers };
   if (!own("X-Report-Abuse")) headers["X-Report-Abuse"] = url;
@@ -22,6 +26,7 @@ export function annotate(body, token, contact, domain) {
       body.headers["CFBL-Feedback-ID"] = token;
     }
   }
+  if (!link) return;
   const label = "Report abuse";
   if (body.text) body.text += "\n\n" + label + ": " + url;
   if (body.html) {
