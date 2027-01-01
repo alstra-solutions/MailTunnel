@@ -1,3 +1,4 @@
+import { checkRecipients, blocked, normalize } from "./disposable.js";
 import { holding } from "./maintenance.js";
 import { annotate } from "./complaints.js";
 import { hash } from "./db.js";
@@ -16,7 +17,7 @@ import {
   get,
   suppress,
 } from "./db.js";
-import { domain, mx } from "./dns.js";
+import { mx } from "./dns.js";
 import { health } from "./health.js";
 import { parse } from "node-html-parser";
 import nodemailer from "nodemailer";
@@ -31,8 +32,8 @@ export function email(s) {
     s.includes(".@")
   )
     throw Error();
-  domain(s.split("@")[1]);
-  return s.toLowerCase();
+  const [local, host] = s.split("@");
+  return local.toLowerCase() + "@" + normalize(host);
 }
 const addresses = (a) =>
   [a || []].flat().map((x) => ({
@@ -62,6 +63,15 @@ export async function prepare(m, owner, envelope) {
     (!envelope && !to.length)
   )
     throw Error();
+  await checkRecipients(
+    envelope ||
+      [m.to, m.cc, m.bcc]
+        .flat()
+        .filter(Boolean)
+        .map((x) => x.address),
+    sender,
+    envelope ? "smtp" : "api",
+  );
   let ref = m.reference_id ?? random(12);
   if (!/^[0-9a-f]{24}$/i.test(ref)) throw Error();
   let due = scheduled(m.scheduled_at);
@@ -142,6 +152,12 @@ export async function prepare(m, owner, envelope) {
 }
 export async function enqueue(batch) {
   if (holding()) throw Object.assign(Error(), { status: 503 });
+  for (const job of batch)
+    await checkRecipients(
+      job.recipients,
+      job.sender,
+      job.resentFrom ? "resend" : "queue",
+    );
   let db = await pool.connect();
   try {
     await db.query("begin");
@@ -327,6 +343,12 @@ export async function tick({ inspect = health, send = dispatch } = {}) {
     `select * from deliveries join messages using(ref) where state in ('queued','deferred') and due<=now() and (next_check is null or next_check<=now()) order by due limit 1`,
   );
   if (!row) return;
+  // Scheduled deliveries and retries may predate the latest list.
+  if (blocked(row.recipient))
+    return q(
+      "update deliveries set state='disposable_domain',waiting_for=null,next_check=null where id=$1 and state in ('queued','deferred')",
+      [row.id],
+    );
   if (await one("select 1 from suppressed where email=$1", [row.recipient]))
     return q(
       "update deliveries set state='suppressed' where id=$1 and state in ('queued','deferred')",
@@ -392,6 +414,7 @@ export async function tick({ inspect = health, send = dispatch } = {}) {
     },
     report,
   );
+  if (blocked(row.recipient)) return;
   if (
     !(await one(
       `update deliveries set state='sending',next_check=null,waiting_for=null,due=now(),attempts=attempts+1,links=$2,bounce_hash=$5,complaint_hash=$6 where id=$1 and state in ('queued','deferred') and due<=now() and exists(select 1 from resources where kind='Exit Nodes' and name=$3 and detail->>'ip'=$4 and detail->>'paused'='false' and detail->>'authorized'='true') and not exists(select 1 from suppressed where email=recipient) returning id`,

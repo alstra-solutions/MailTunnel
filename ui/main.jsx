@@ -1,3 +1,4 @@
+import { Disposable } from "./disposable";
 import { Records, Tester, Complaints } from "./tools";
 import { pairFields, pairingLink } from "../pairing.js";
 import { Editor } from "./editor";
@@ -62,6 +63,7 @@ const pages = {
   Deliverability: ChartColumn,
   "Deliverability Tester": Mail,
   Complaints: ShieldOff,
+  "Disposable domains": ShieldOff,
   Domains: Globe,
   Identities: AtSign,
   "Exit Nodes": Route,
@@ -434,6 +436,10 @@ function App() {
                   </div>
                 ))}
               </div>
+              <button className="step" onClick={() => go("Disposable domains")}>
+                Disposable domains · {data.disposable.rejected} rejected{" "}
+                <ArrowRight />
+              </button>
               <button className="step" onClick={() => go("Complaints")}>
                 Complaints · {data.complaintStats.total} reports ·{" "}
                 {data.complaintStats.pending} pending ·{" "}
@@ -510,6 +516,9 @@ function App() {
           )}
           {page === "DNS Health" && <Records records={dns} />}
           {page === "Deliverability Tester" && <Tester api={api} data={data} />}
+          {page === "Disposable domains" && (
+            <Disposable data={data.disposable} api={api} load={load} />
+          )}
           {page === "Complaints" && <Complaints data={data} save={save} />}
           {page === "Exit Nodes" && (
             <div className="panel">

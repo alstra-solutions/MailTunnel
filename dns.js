@@ -5,7 +5,9 @@ export function domain(name) {
   if (
     typeof name !== "string" ||
     name.length > 253 ||
-    !/^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(name)
+    !/^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/i.test(
+      name,
+    )
   )
     throw Error("Invalid domain");
   return name.toLowerCase();

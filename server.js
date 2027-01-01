@@ -1,3 +1,4 @@
+import * as disposable from "./disposable.js";
 import { probeWindow, windowStatus } from "./maintenance.js";
 import { activate, activationReceipt } from "./activation.js";
 import { publicReports, reviewSQL, review } from "./complaints.js";
@@ -47,6 +48,7 @@ import { domain } from "./dns.js";
 import { hookSchema, notify } from "./hooks.js";
 retryPolicy();
 await init();
+await disposable.restore();
 
 const manageUpdate = updateManager({ db: { find, one }, dispatch, env });
 await q(hookSchema);
@@ -126,6 +128,7 @@ reports(app, dispatch);
 publicReports(app);
 app.use(express.json({ limit: "26mb" }));
 auth(app);
+disposable.routes(app);
 import { account } from "./account.js";
 account(app);
 function country(req) {
@@ -269,11 +272,17 @@ app.post("/admin/review", async (req, res) => {
   await review(req.body);
   res.json({});
 });
-let activity =
-  "select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check from deliveries join messages using(ref) order by created desc";
+let activity = `select ref,sender,subject,recipient,state,attempts,created,due,opened,clicked,events,waiting_for,next_check from deliveries join messages using(ref)
+ union all select null,sender,null,recipient,'disposable_domain',0,created,null,null,null,jsonb_build_array(jsonb_build_object('reason','disposable_domain','channel',channel)),null,null from disposable_rejections order by created desc`;
 app.get("/admin/data", async (req, res) => {
   let mailbox = await get("Mailbox");
   res.json({
+    disposable: {
+      ...disposable.details(),
+      ...(await one(
+        "select (select count(*) from disposable_rejections)+(select count(*) from deliveries where state='disposable_domain') as rejected",
+      )),
+    },
     complaintStats: await one(
       "select count(*)::int total,count(*) filter(where resolution='pending')::int pending,count(distinct delivery)::int correlated,count(*) filter(where resolution='suppress')::int blocked from complaints",
     ),
@@ -510,6 +519,10 @@ app.use((error, req, res, next) => {
       ? 503
       : 400;
   if (status === 503) res.set("Retry-After", "30");
+  if (error instanceof disposable.DisposableError)
+    return res
+      .status(422)
+      .json({ success: false, message: error.message, data: null });
   if (req.path.startsWith("/v1/"))
     return res.status(status).json({ error: { message: "Request rejected" } });
   res.status(status).json({
@@ -535,6 +548,7 @@ async function loop(fn, ms) {
     setTimeout(() => loop(fn, ms), ms);
   }
 }
+loop(disposable.daily, 3600000);
 loop(tick, 2000);
 loop(scan, 300000);
 loop(

@@ -1,3 +1,4 @@
+import { checkRecipients, DisposableError } from "./disposable.js";
 import { authenticatedReport, recordReport } from "./report-trust.js";
 import { submissionError } from "./retry.js";
 import { permits } from "./applications.js";
@@ -6,7 +7,7 @@ import { simpleParser } from "mailparser";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
 import { q, random, find, hash, get, one, smtpHost } from "./db.js";
-import { prepare, enqueue } from "./queue.js";
+import { prepare, enqueue, email } from "./queue.js";
 import { lookup, safe, domain } from "./dns.js";
 async function credentialFor(username) {
   let row = await one(
@@ -22,6 +23,8 @@ export function submission(pem, secure = true) {
     secure,
     minVersion: "TLSv1.2",
     hideDSN: true,
+    // Let the controller validate a final DNS root dot before policy checks.
+    lenientAddressParsing: true,
     hideSMTPUTF8: true,
     hideREQUIRETLS: true,
     socketTimeout: 300000,
@@ -37,6 +40,14 @@ export function submission(pem, secure = true) {
             responseCode: 555,
           }),
         );
+      if (address.address)
+        try {
+          email(address.address);
+        } catch {
+          return cb(
+            Object.assign(Error("5.1.7 Invalid sender"), { responseCode: 553 }),
+          );
+        }
       cb();
     },
     onRcptTo(address, session, cb) {
@@ -46,9 +57,44 @@ export function submission(pem, secure = true) {
             responseCode: 555,
           }),
         );
-      cb();
+      if (!session.user)
+        return cb(
+          Object.assign(Error("5.7.0 Authentication required"), {
+            responseCode: 530,
+          }),
+        );
+      try {
+        email(address.address);
+      } catch {
+        return cb(
+          Object.assign(Error("5.1.3 Invalid recipient"), {
+            responseCode: 553,
+          }),
+        );
+      }
+      checkRecipients(
+        [address.address],
+        session.envelope.mailFrom?.address,
+        "smtp",
+      ).then(
+        () => cb(),
+        (error) => {
+          const blocked = error instanceof DisposableError;
+          cb(
+            Object.assign(
+              Error(
+                blocked
+                  ? "5.7.1 " + error.message
+                  : "4.3.0 Recipient check unavailable",
+              ),
+              { responseCode: blocked ? 550 : 451 },
+            ),
+          );
+        },
+      );
     },
-    hideENHANCEDSTATUSCODES: false,
+    // smtp-server otherwise prepends 5.1.1 to every 550, including policy refusals.
+    hideENHANCEDSTATUSCODES: true,
     allowInsecureAuth: false,
     key: pem,
     cert: pem,
@@ -147,6 +193,12 @@ export function submission(pem, secure = true) {
           await enqueue([job]);
           cb(null, "Queued " + job.ref);
         } catch (error) {
+          if (error instanceof DisposableError)
+            return cb(
+              Object.assign(Error("5.7.1 " + error.message), {
+                responseCode: 550,
+              }),
+            );
           const { responseCode, message } = submissionError(error);
           cb(Object.assign(Error(message), { responseCode }));
         }

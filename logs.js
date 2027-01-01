@@ -1,3 +1,4 @@
+import { checkRecipients } from "./disposable.js";
 import { one, q, origin, random } from "./db.js";
 import { mx } from "./dns.js";
 import { compose, enqueue } from "./queue.js";
@@ -67,6 +68,7 @@ export function logs(app) {
     )
       return res.sendStatus(422);
     let recipients = deliveries.map((d) => d.recipient);
+    await checkRecipients(recipients, row.sender, "resend");
     for (let domain of new Set(recipients.map((r) => r.split("@")[1])))
       await mx(domain);
     let ref = random(12);
