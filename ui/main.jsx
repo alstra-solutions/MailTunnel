@@ -554,12 +554,13 @@ function App() {
                 <p>
                   New exits are paused. Verify the signature, authorize SPF,
                   then review DNS Health and queued recipients before enabling
-                  delivery. Set a DNS-only A record and matching provider PTR.
-                  Open TCP 80 and 443, allow outbound 25 and 853. Enter the new
-                  hostname at the prompt.
+                  delivery. Use a dedicated Linux VPS with Docker and Compose v2.
+                  Disable host swap and set a DNS-only A record and matching
+                  provider PTR. Allow inbound TCP 80 and 443 and outbound TCP
+                  25 and 853. Run these commands from a root shell.
                 </p>
                 <pre>
-                  {'git clone https://github.com/alstra-solutions/MailTunnel-Exit.git\ncd MailTunnel-Exit\nread -rp "New DNS-only hostname: " EXIT_HOST\nprintf "%s\\n" "EXIT_HOST=$EXIT_HOST" "CONTROLLER_KEY=' +
+                  {'git clone --branch main https://github.com/alstra-solutions/MailTunnel-Exit.git /opt/mailtunnel-exit\ncd /opt/mailtunnel-exit\numask 077\nread -rp "New DNS-only hostname: " EXIT_HOST\nprintf "%s\\n" "EXIT_HOST=$EXIT_HOST" "CONTROLLER_KEY=' +
                     controller +
                     '" > .env\ndocker compose up -d --build'}
                 </pre>
@@ -568,6 +569,13 @@ function App() {
                   DNS-only A record at the exit IP. Caddy issues the TLS
                   certificate for that hostname.
                 </p>
+                <p>
+                  For native bounce reception, use an IPv4-only DNS target
+                  and allow inbound TCP 25. Run the bounce installer after HTTPS
+                  has a valid certificate. Publish the bounce MX records shown
+                  in DNS Health.
+                </p>
+                <pre>sudo bash deploy/bounce-install.sh {host}</pre>
                 <p>
                   On the VPS, run the submission installer from
                   /opt/mailtunnel-exit. Allow inbound TCP 465, 587 and 2525 on
