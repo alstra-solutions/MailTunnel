@@ -85,7 +85,41 @@ test(
       ).n,
       1,
     );
+    const grant = "b".repeat(32) + "/" + name + "," + ip + "/spf/example.org";
+    const sign = async (node, job) => {
+      assert.deepEqual(job, { probe: true });
+      return { verified: true, host: name };
+    };
+    const dns = async (n, t) =>
+      t === "PTR"
+        ? [name]
+        : t === "TXT"
+          ? ["v=spf1 ip4:" + ip + " -all"]
+          : [ip];
+    await assert.rejects(provision(grant, sign, async () => [ip]));
+    await assert.rejects(
+      provision(grant, async () => ({ verified: false }), dns),
+    );
+    await assert.rejects(provision(grant.replace(ip, "8.8.4.4"), sign, dns));
+    assert.equal((await find("Exit Nodes", name)).authorized, false);
+    assert.equal(await provision(grant, sign, dns), "verified");
+    assert.equal(await provision(grant, sign, dns), "confirmed");
+    assert.deepEqual(await find("Exit Nodes", name), {
+      ip,
+      paused: true,
+      verified: true,
+      authorized: true,
+    });
+    assert.equal(
+      (
+        await one(
+          "select count(*)::int n from config where k like 'provision-%'",
+        )
+      ).n,
+      2,
+    );
     await q("delete from resources where kind='Exit Nodes'");
+    await assert.rejects(provision(grant, sign, dns));
     await assert.rejects(run());
     assert.equal(await find("Exit Nodes", name), undefined);
   },

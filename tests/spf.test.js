@@ -80,12 +80,36 @@ test("managed record is opt-in and refuses adoption, duplicates and aliases", as
   await publish(sharedValue(ips), config, request);
   await publish(sharedValue(ips), config, request);
   assert.equal(writes, 1);
-  await publish(sharedValue([]), config, request);
-  assert.equal(writes, 2);
+  assert.equal(sharedValue([]), null);
+  await assert.rejects(publish(sharedValue([]), config, request));
+  await assert.rejects(publish("v=spf1 -all", config, request));
+  assert.equal(writes, 1);
   records.push(records[0]);
   await assert.rejects(publish(sharedValue(ips), config, request));
   records = [{ name: shared, type: "TXT", content: '"v=spf1 ~all"' }];
   await assert.rejects(publish(sharedValue(ips), config, request));
   records = [{ name: shared, type: "CNAME" }];
   await assert.rejects(publish(sharedValue(ips), config, request));
+});
+
+test("preserve dynamic provider includes, account for their lookups and recognize the shared policy", async () => {
+  const record =
+    "v=spf1 include:provider.example.org include:" + shared + " ~all";
+  let count = 5;
+  const get = async (n) =>
+    n === shared
+      ? [sharedValue(ips)]
+      : ["v=spf1 " + "a:relay.example.org ".repeat(count) + "~all"];
+  const p = await planSPF([record], ips, shared, get);
+  assert.equal(p.complete, false);
+  assert.equal(p.include, record);
+  assert.equal(
+    p.direct,
+    "v=spf1 include:provider.example.org ip4:8.8.8.8 ~all",
+  );
+  assert.equal(p.ok, true);
+  assert.equal(p.lookups + 1, 7);
+  await assert.rejects(flattenPolicy("provider.example.org", get));
+  count = 9;
+  assert.equal((await planSPF([record], ips, shared, get)).include, null);
 });

@@ -588,16 +588,28 @@ function App() {
                 policy per domain. Direct snapshots need refreshing whenever
                 providers change.
               </p>
-              <pre>{data.shared} · TXT</pre>
+              {data.sharedPolicy ? (
+                <pre>
+                  {data.shared} · TXT{"\n"}
+                  {data.sharedPolicy}
+                </pre>
+              ) : (
+                <p role="status">{data.emptySPF}</p>
+              )}
               <p>
                 {data.managedEnabled
-                  ? "Automatic publishing enabled every five minutes."
+                  ? data.sharedPolicy
+                    ? "Automatic publishing enabled every five minutes."
+                    : "Automatic publishing suspended."
                   : "Automatic publishing disabled."}{" "}
                 Only the managed shared record can be changed. Sender records
                 stay under your control.
               </p>
               <Button
-                disabled={!data.managedReady && !data.managedEnabled}
+                disabled={
+                  (!data.managedReady || !data.sharedPolicy) &&
+                  !data.managedEnabled
+                }
                 onClick={() =>
                   confirm(
                     "Change automatic publishing of the shared SPF record?",
@@ -648,7 +660,7 @@ function App() {
                           <button
                             onClick={() =>
                               confirm(
-                                "Change SPF authorization for this IP? Revoking also pauses delivery.",
+                                "Change SPF authorization for this IP? Revoking also pauses delivery. After the last revocation, remove obsolete DNS authorizations manually.",
                               ) &&
                               save({
                                 kind: r.detail.authorized
@@ -732,8 +744,13 @@ function App() {
             <>
               <h2>Bounce mailbox</h2>
               <p>
-                Use a dedicated plus-addressed mailbox with IMAP on 993.
-                Optional SMTP verification uses port 465. Current mailbox ·{" "}
+                Immediate SMTP failures are recorded automatically. To track
+                later bounces, enter a dedicated mailbox such as
+                bounces@example.org and its IMAP credentials (TLS port 993). Its
+                provider must deliver bounces+tag@example.org to that same inbox
+                and preserve the tagged To address. The mailbox domain becomes
+                the envelope sender domain for SPF. SMTP on port 465 is optional
+                for credential verification. Current mailbox ·{" "}
                 {data.mailbox || "unconfigured"}
               </p>
               {form("Mailbox")}

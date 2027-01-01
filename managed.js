@@ -15,6 +15,8 @@ let busy = false;
 export async function publish(value, config = env, request = fetch) {
   let { CF_SPF_ZONE_ID: zone, CF_SPF_TOKEN: token, CF_SPF_WRITE: opt } = config;
   if (
+    !value ||
+    !/^v=spf1 (?:ip4:[0-9.]+ )+-all$/.test(value) ||
     opt !== "true" ||
     !token ||
     !/^\w{32}$/.test(zone) ||
@@ -72,5 +74,6 @@ export async function publish(value, config = env, request = fetch) {
 }
 export async function sync() {
   if (!configured()) return;
-  await publish(sharedValue(await authorized()));
+  const value = sharedValue(await authorized());
+  if (value) await publish(value);
 }

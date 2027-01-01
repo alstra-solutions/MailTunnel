@@ -1,9 +1,15 @@
 import { domain, lookup, safe } from "./dns.js";
 import { host, smtpHost, env, list, find, get } from "./db.js";
 import { authorized, shared } from "./managed.js";
-import { flattenPolicy, planSPF, sharedValue, spfRecord } from "./spf.js";
+import {
+  emptySPF,
+  flattenPolicy,
+  planSPF,
+  sharedValue,
+  spfRecord,
+} from "./spf.js";
 export const flatten = flattenPolicy;
-export async function exitRecords(node) {
+export async function exitRecords(node, resolve = lookup) {
   let {
     name,
     detail: { ip },
@@ -17,7 +23,7 @@ export async function exitRecords(node) {
     let actual = [],
       ok = false;
     try {
-      actual = await lookup(owner, type, true);
+      actual = await resolve(owner, type, true);
       ok =
         type === "A"
           ? actual.length === 1 && actual[0] === ip && safe(ip)
@@ -32,8 +38,9 @@ export async function exitRecords(node) {
 export async function spfPreview(name, ips) {
   let actual = [];
   try {
-    actual = await lookup(name, "TXT");
-    let plan = await planSPF(actual, ips, shared);
+    const get = (n, t) => lookup(n, t, true);
+    actual = await get(name, "TXT");
+    let plan = await planSPF(actual, ips, shared, get);
     return {
       scope: "Envelope",
       name,
@@ -41,7 +48,9 @@ export async function spfPreview(name, ips) {
       actual,
       ok: plan.ok,
       value: [
-        "Replace the existing SPF record with ONE option. Preserve unrelated TXT records.",
+        plan.ok
+          ? "Authorized. No change needed. Alternatives for reference only."
+          : "Use a single SPF policy. Preserve unrelated TXT records.",
         plan.complete
           ? "Direct flattening · 0 DNS lookups"
           : "Direct exit IPs · existing mechanisms retained",
@@ -83,7 +92,7 @@ export async function health(sender, node) {
     let actual = [],
       ok = false;
     try {
-      actual = await lookup(name, type);
+      actual = await lookup(name, type, name === shared);
       ok = test(actual);
     } catch {}
     records.push({ scope, name, type, value, actual, ok });
@@ -97,8 +106,8 @@ export async function health(sender, node) {
       "Shared SPF · optional",
       shared,
       "TXT",
-      policy,
-      (a) => spfRecord(a) === policy,
+      policy || emptySPF,
+      (a) => !!policy && spfRecord(a) === policy,
     );
   }
   for (let item of node ? [node] : await list("Exit Nodes"))

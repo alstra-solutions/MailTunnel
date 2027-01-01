@@ -39,6 +39,7 @@ export async function flattenPolicy(
   get = lookup,
   budget = { left: 10 },
   chain = [],
+  analysis,
 ) {
   name = name.toLowerCase();
   if (chain.includes(name) || !/^[a-z0-9_.-]{1,253}$/.test(name))
@@ -52,17 +53,29 @@ export async function flattenPolicy(
     if (part.startsWith("include:")) {
       if (--budget.left < 0) throw Error("SPF exceeds ten lookups");
       ips.push(
-        ...(await flattenPolicy(part.slice(8), get, budget, [...chain, name])),
+        ...(await flattenPolicy(
+          part.slice(8),
+          get,
+          budget,
+          [...chain, name],
+          analysis,
+        )),
       );
     } else if (/^ip[46]:/.test(part)) {
       parseIP(part);
       ips.push(part);
+    } else if (analysis && /^(?:a|mx)(?::[a-z0-9_.-]+)?$/.test(part)) {
+      if (--budget.left < 0) throw Error("SPF exceeds ten lookups");
+      analysis.dynamic = true;
     } else
       throw Error("Only positive IP and include terms can be flattened safely");
   }
   return [...new Set(ips)];
 }
+export const emptySPF =
+  "No verified exit is authorized for SPF. In Exit Nodes, verify the server and select Authorize SPF. Delivery can stay paused. Publishing is suspended. Review existing DNS manually.";
 export function sharedValue(ips) {
+  if (!ips.length) return null;
   if (!ips.every((v) => safe(v) && ip.parse(v).kind() === "ipv4"))
     throw Error("Invalid exit IP");
   return [
@@ -73,7 +86,7 @@ export function sharedValue(ips) {
 }
 export async function planSPF(rows, ips, shared, get = lookup) {
   let current = spfRecord(rows);
-  if (!ips.length) throw Error("No verified exit is authorized for SPF.");
+  if (!ips.length) throw Error(emptySPF);
   let { terms, tail } = split(current || "v=spf1 -all");
   let literal = terms.map((t) => t.toLowerCase().replace(/^\+/, ""));
   let base = literal.filter((t) => t !== "include:" + shared);
@@ -97,9 +110,13 @@ export async function planSPF(rows, ips, shared, get = lookup) {
     if (!/^(include:|a$|a[:/]|mx$|mx[:/]|exists:)/.test(term))
       throw Error("Review unsupported SPF mechanism manually.");
     if (--budget.left < 0) throw Error("SPF exceeds ten lookups");
-    if (term.startsWith("include:"))
-      expanded.push(...(await flattenPolicy(term.slice(8), get, budget)));
-    else complete = false;
+    if (term.startsWith("include:")) {
+      const analysis = {};
+      expanded.push(
+        ...(await flattenPolicy(term.slice(8), get, budget, [], analysis)),
+      );
+      if (analysis.dynamic) complete = false;
+    } else complete = false;
   }
   let missing = ips
     .filter((addr) => !expanded.some((t) => includesIP(t, addr)))

@@ -27,8 +27,8 @@ services:
       TRUSTED_PROXY: ${TRUSTED_PROXY:-}
     healthcheck:
       test: ["CMD","node","readiness.js"]
-      interval: 10s
-      timeout: 5s
+      interval: 15s
+      timeout: 12s
       retries: 6
     depends_on:
       db:

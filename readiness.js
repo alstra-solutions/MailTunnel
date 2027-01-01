@@ -1,4 +1,8 @@
 import { env, find, get, hash, pool } from "./db.js";
+import { spfPreview } from "./health.js";
+import { authorized, shared } from "./managed.js";
+import { sharedValue } from "./spf.js";
+import { lookup } from "./dns.js";
 import { pairingLink } from "./pairing.js";
 try {
   const response = await fetch(
@@ -6,7 +10,7 @@ try {
   );
   if (!response.ok || !(await response.json()).ok) throw Error();
   if (env.PROVISION_PAUSED_EXIT) {
-    const [id, pair] = env.PROVISION_PAUSED_EXIT.split("/");
+    const [id, pair, action, sender] = env.PROVISION_PAUSED_EXIT.split("/");
     const { name, ip } = pairingLink("#pair=" + pair);
     const audit = await get("provision-" + hash(id));
     const detail = await find("Exit Nodes", name);
@@ -15,10 +19,26 @@ try {
       audit.ip !== ip ||
       detail?.ip !== ip ||
       detail.verified !== true ||
-      detail.authorized !== false ||
+      detail.authorized !== (action === "spf") ||
       detail.paused !== true
     )
       throw Error();
+    if (action === "spf") {
+      if (
+        audit.action !== "authorize paused exit SPF" ||
+        !(await find("Domains", sender))
+      )
+        throw Error();
+      const envelope = (await get("Mailbox"))?.address.split("@")[1] || sender;
+      const ips = await authorized();
+      if (
+        envelope !== sender ||
+        !ips.includes(ip) ||
+        !(await spfPreview(envelope, ips)).ok ||
+        !(await lookup(shared, "TXT", true)).includes(sharedValue(ips))
+      )
+        throw Error();
+    }
   }
 } catch {
   process.exitCode = 1;

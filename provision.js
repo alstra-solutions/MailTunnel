@@ -1,7 +1,8 @@
 import { pairFields, pairingLink } from "./pairing.js";
 import { host, smtpHost, env, pool, find, hash } from "./db.js";
 import { dispatch } from "./queue.js";
-import { lookup, safe } from "./dns.js";
+import { exitRecords } from "./health.js";
+import { domain, lookup, safe } from "./dns.js";
 
 export async function newExit(name, ip) {
   if (
@@ -19,9 +20,20 @@ export async function verifyExit(name, detail, send = dispatch) {
   if (proof?.verified !== true || proof.host !== name) throw Error();
 }
 
+export async function authorizeExit(name, detail, resolve = lookup) {
+  if (
+    !detail.verified ||
+    !(await exitRecords({ name, detail }, resolve)).every((r) => r.ok)
+  )
+    throw Error();
+  detail.authorized = true;
+}
 export async function provision(value, send = dispatch, resolve = lookup) {
   const [id, pair, ...extra] = value.split("/");
-  if (!/^[a-f0-9]{32}$/.test(id) || extra.length) throw Error();
+  const grant =
+    extra.length === 2 && extra[0] === "spf" && domain(extra[1]) === extra[1];
+  const action = grant ? "authorize paused exit SPF" : "verify paused exit";
+  if (!/^[a-f0-9]{32}$/.test(id) || (extra.length && !grant)) throw Error();
   const { name, ip } = pairingLink("#pair=" + pair) || {};
   const detail = await newExit(name, ip);
   const key = "provision-" + hash(id);
@@ -41,17 +53,31 @@ export async function provision(value, send = dispatch, resolve = lookup) {
       row &&
       (row.detail.ip !== ip ||
         row.detail.paused !== true ||
-        row.detail.authorized !== false)
+        (!grant && row.detail.authorized !== false))
+    )
+      throw Error();
+    if (
+      grant &&
+      (!row?.detail.verified || typeof row.detail.authorized !== "boolean")
     )
       throw Error();
     if (audit) {
+      if (audit.v.action !== action || row?.detail.authorized !== grant)
+        throw Error();
       if (audit.v.name !== name || audit.v.ip !== ip || !row?.detail.verified)
         throw Error();
     } else {
       const addresses = await resolve(name, "A", true);
       if (addresses.length !== 1 || addresses[0] !== ip) throw Error();
       await verifyExit(name, detail, send);
-      if (row)
+      if (grant) {
+        const existing = { ...row.detail };
+        await authorizeExit(name, existing, resolve);
+        await query(
+          "update resources set detail=$2 where kind='Exit Nodes' and name=$1",
+          [name, existing],
+        );
+      } else if (row)
         await query(
           "update resources set detail=detail||'{\"verified\":true}'::jsonb where kind='Exit Nodes' and name=$1",
           [name],
@@ -64,7 +90,7 @@ export async function provision(value, send = dispatch, resolve = lookup) {
       await query("insert into config(k,v) values($1,$2)", [
         key,
         {
-          action: "verify paused exit",
+          action,
           source: "deployment",
           name,
           ip,
@@ -78,7 +104,7 @@ export async function provision(value, send = dispatch, resolve = lookup) {
       saved?.ip !== ip ||
       saved.paused !== true ||
       saved.verified !== true ||
-      saved.authorized !== false
+      saved.authorized !== grant
     )
       throw Error();
     return audit ? "confirmed" : "verified";

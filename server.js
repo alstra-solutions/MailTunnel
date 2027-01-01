@@ -1,4 +1,5 @@
-import { newExit, verifyExit, provision } from "./provision.js";
+import { newExit, verifyExit, provision, authorizeExit } from "./provision.js";
+import { emptySPF, sharedValue } from "./spf.js";
 import { retryPolicy, submissionError } from "./retry.js";
 import { inboundSchema } from "./inbound.js";
 import { authorized, shared, sync, configured } from "./managed.js";
@@ -210,6 +211,8 @@ app.get("/admin/data", async (req, res) => {
     controller: (await get("pair")).public,
     updateReady: controllerConfigured(env),
     shared,
+    sharedPolicy: sharedValue(await authorized()),
+    emptySPF,
     managedReady: configured(),
     managedEnabled: !!(await get("managedSPF")),
     mailbox: mailbox?.address,
@@ -293,7 +296,7 @@ app.post("/admin/save", async (req, res) => {
     }
     case "Manage SPF": {
       if (req.body.enable === true) {
-        if (!configured()) throw Error();
+        if (!configured() || !(await authorized()).length) throw Error();
         await sync();
         await put("managedSPF", true);
       } else await put("managedSPF", false);
@@ -322,10 +325,10 @@ app.post("/admin/save", async (req, res) => {
         }
         detail.verified = true;
         if (kind === "Authorize SPF" || kind === "Enable exit") {
-          if (!(await exitRecords({ name, detail })).every((r) => r.ok))
-            throw Error();
-          if (kind === "Authorize SPF") detail.authorized = true;
+          if (kind === "Authorize SPF") await authorizeExit(name, detail);
           else {
+            if (!(await exitRecords({ name, detail })).every((r) => r.ok))
+              throw Error();
             if (!detail.authorized || req.body.confirm !== true) throw Error();
             detail.paused = false;
           }
