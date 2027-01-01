@@ -28,12 +28,10 @@ export function email(s) {
   return s.toLowerCase();
 }
 const addresses = (a) =>
-  [a || []]
-    .flat()
-    .map((x) => ({
-      address: email(x.address),
-      name: String(x.display_name || x.name || ""),
-    }));
+  [a || []].flat().map((x) => ({
+    address: email(x.address),
+    name: String(x.display_name || x.name || ""),
+  }));
 export async function prepare(m, owner, envelope) {
   let sender = email(m.from.address),
     to = addresses(m.to),
@@ -256,16 +254,36 @@ export async function tick() {
       "update deliveries set state='suppressed' where id=$1 and state in ('queued','deferred')",
       [row.id],
     );
+  // Move blocked work behind other due recipients without recording an SMTP attempt.
+  async function hold() {
+    await q(
+      "update deliveries set due=now()+interval '5 minutes' where id=$1 and state in ('queued','deferred')",
+      [row.id],
+    );
+  }
   let sender = row.sender.split("@")[1],
     keys = await find("Domains", sender),
     nodes = await list("Exit Nodes");
-  if (!keys || !nodes.length || !(await find("Identities", row.sender))) return;
+  if (!keys || !nodes.length || !(await find("Identities", row.sender)))
+    return hold();
   let index =
       Number((await one("select sum(attempts) n from deliveries")).n) %
       nodes.length,
     node = nodes[index];
-  if (!(await health(sender, node)).every((x) => x.ok)) return;
-  await mx(row.recipient.split("@")[1]);
+  let valid = false;
+  for (let offset = 0; offset < nodes.length; offset++) {
+    node = nodes[(index + offset) % nodes.length];
+    if ((await health(sender, node)).every((x) => x.ok)) {
+      valid = true;
+      break;
+    }
+  }
+  if (!valid) return hold();
+  try {
+    await mx(row.recipient.split("@")[1]);
+  } catch {
+    return hold();
+  }
   let { raw, links } = await compose(row, {
     domainName: sender,
     keySelector: "mt",

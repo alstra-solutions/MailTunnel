@@ -22,6 +22,7 @@ create table if not exists config(k text primary key,v jsonb);
 create table if not exists resources(kind text,name text,detail jsonb default '{}',primary key(kind,name));
 create table if not exists messages(ref text primary key,owner text,sender text,subject text,body jsonb,created timestamptz default now());
 create table if not exists deliveries(id text primary key,ref text references messages,recipient text,state text default 'queued',due timestamptz default now(),attempts int default 0,opened timestamptz,clicked timestamptz,links jsonb default '[]',events jsonb default '[]',unique(ref,recipient));
+alter table deliveries add column if not exists country text;
 create index if not exists ready on deliveries(state,due);
 create table if not exists suppressed(email text primary key,reason text,created timestamptz default now());
 `);

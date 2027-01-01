@@ -59,6 +59,7 @@ const pages = {
   "DNS Health": Radio,
   "SPF Flattening": Network,
   "API Keys": KeyRound,
+  "Account Keys": ShieldCheck,
   SMTP: Mail,
   Templates: FileCode,
   Suppressions: ShieldOff,
@@ -76,6 +77,7 @@ const fields = {
   "Exit Nodes": ["name", "ip"],
   "SPF Flattening": ["name"],
   "API Keys": ["name"],
+  "Account Keys": ["name"],
   SMTP: ["name"],
   Templates: ["name", "subject", "html"],
   Suppressions: ["csv"],
@@ -95,6 +97,7 @@ const hints = {
   "Exit Nodes": "DNS-only hostname",
   "SPF Flattening": "Domain with strict SPF",
   "API Keys": "Key label",
+  "Account Keys": "Account API key label",
   SMTP: "SMTP username",
   Templates: "Numeric template ID",
 };
@@ -345,7 +348,7 @@ function App() {
             <PanelLeft size={17} />
           </button>
           Workspace <span>/</span> {page}
-          <span className="online">● Connected</span>
+          <span className="online">● Connected {data.geo || ""}</span>
         </header>
         <section>
           <div className="heading">
@@ -478,7 +481,7 @@ function App() {
           )}
           {page === "SMTP" && (
             <pre>
-              {smtpHost} · 465 · Implicit TLS · LOGIN / PLAIN · Listmonk
+              {smtpHost} · 465 / 2465 · Implicit TLS · LOGIN / PLAIN · Listmonk
             </pre>
           )}
           {page === "API Keys" && (

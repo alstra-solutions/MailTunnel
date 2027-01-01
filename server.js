@@ -43,8 +43,20 @@ app.get("/health", async (req, res) => {
 });
 app.use(express.json({ limit: "15mb" }));
 auth(app);
+import { account } from "./account.js";
+account(app);
+function country(req) {
+  const value = req.get("CF-IPCountry");
+  return env.TRUSTED_PROXY === req.socket.remoteAddress &&
+    /^[A-Z]{2}$/.test(value)
+    ? value
+    : null;
+}
 app.get("/o/:id", async (req, res) => {
-  await q("update deliveries set opened=now() where id=$1", [req.params.id]);
+  await q(
+    "update deliveries set opened=now(),country=coalesce(country,$2) where id=$1",
+    [req.params.id, country(req)],
+  );
   res
     .type("gif")
     .send(
@@ -53,8 +65,8 @@ app.get("/o/:id", async (req, res) => {
 });
 app.get("/c/:id/:i", async (req, res) => {
   let hit = await one(
-    "update deliveries set clicked=now() where id=$1 returning links",
-    [req.params.id],
+    "update deliveries set clicked=now(),country=coalesce(country,$2) where id=$1 returning links",
+    [req.params.id, country(req)],
   );
   let url = hit?.links[Number(req.params.i)];
   if (!/^https?:\/\//i.test(url)) return res.sendStatus(404);
@@ -193,6 +205,7 @@ app.post("/admin/save", async (req, res) => {
       if (!(await find("Domains", name.split("@")[1]))) throw Error();
       break;
     case "SMTP":
+    case "Account Keys":
     case "API Keys":
       secret = random();
       detail = { hash: hash(secret) };
@@ -267,14 +280,11 @@ app.post("/admin/save", async (req, res) => {
 });
 app.use(express.static("dist"));
 app.use((e, req, res, next) =>
-  res
-    .status(e.status === 413 ? 413 : 400)
-    .json({
-      success: false,
-      message:
-        "Request rejected. Check credentials, fields, DNS and duplicates.",
-      data: null,
-    }),
+  res.status(e.status === 413 ? 413 : 400).json({
+    success: false,
+    message: "Request rejected. Check credentials, fields, DNS and duplicates.",
+    data: null,
+  }),
 );
 let smtp;
 if (env.SMTP_PEM) {

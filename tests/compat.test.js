@@ -133,9 +133,26 @@ test(
       ).status,
       200,
     );
+    const acct = random();
+    await add("Account Keys", name, { hash: hash(acct) });
+    let endpoint = process.env.ORIGIN + "/v1/";
+    assert.equal((await fetch(endpoint + "domains", { headers })).status, 401);
+    for (let route of [
+      "domains",
+      "suppressions",
+      "statistics/summary",
+      "logs/search",
+    ]) {
+      let response = await fetch(endpoint + route, {
+        method: route === "logs/search" ? "POST" : "GET",
+        headers: { authorization: "Bearer " + acct },
+      });
+      assert.equal(response.status, 200);
+      assert.ok((await response.json()).data);
+    }
     let smtp = nodemailer.createTransport({
       host: "127.0.0.1",
-      port: 2466,
+      port: Number(process.env.TEST_SMTP_PORT || 2466),
       secure: true,
       tls: { rejectUnauthorized: false },
       auth: { user: name, pass: key },
