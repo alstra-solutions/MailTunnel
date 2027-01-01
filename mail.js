@@ -22,6 +22,25 @@ export function submission(pem, secure = true) {
     name: smtpHost,
     secure,
     minVersion: "TLSv1.2",
+    onConnect(session, cb) {
+      if (secure) return cb();
+      // smtp-server couples AUTH command support to the EHLO capability and
+      // to its relay guard. Keep AUTH enabled so its pre-TLS rejection applies.
+      const connection = [...server.connections].find(
+        (c) => c.session === session,
+      );
+      if (!connection) return cb(Error("SMTP connection unavailable"));
+      const send = connection.send.bind(connection);
+      connection.send = (code, data, ...args) => {
+        if (!connection.secure) {
+          if (code === 250 && Array.isArray(data))
+            data = data.filter((line) => !line.startsWith("AUTH "));
+          if (code === 538) data = "5.7.11 Must issue STARTTLS first";
+        }
+        return send(code, data, ...args);
+      };
+      cb();
+    },
     hideDSN: true,
     // Let the controller validate a final DNS root dot before policy checks.
     lenientAddressParsing: true,
