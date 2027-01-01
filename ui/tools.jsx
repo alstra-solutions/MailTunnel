@@ -197,7 +197,7 @@ export function Tester({ api, data }) {
         !error && (
           <p>
             {senders
-              ? "Add an identity and publish its matching DKIM record first."
+              ? "Save a sender under Identities and publish its domain's DKIM record first."
               : "Checking identities…"}
           </p>
         )

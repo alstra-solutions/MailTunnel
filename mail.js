@@ -8,6 +8,7 @@ import { simpleParser } from "mailparser";
 import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
 import { q, random, find, hash, get, one, smtpHost } from "./db.js";
+import { parseHeaders, passthrough } from "./headers.js";
 import { prepare, enqueue, email } from "./queue.js";
 import { lookup, safe, domain } from "./dns.js";
 async function credentialFor(username) {
@@ -178,7 +179,10 @@ export function submission(pem, secure = true) {
           if (stream.sizeExceeded)
             throw Object.assign(Error(), { status: 413 });
           if (!s.user) throw new Refusal(530, "5.7.0 Authentication required");
-          let m = await simpleParser(Buffer.concat(chunks), {
+          const source = Buffer.concat(chunks);
+          chunks = [];
+          const fields = parseHeaders(source);
+          let m = await simpleParser(source, {
             skipHtmlToText: true,
             skipTextToHtml: true,
             skipImageLinks: true,
@@ -191,28 +195,20 @@ export function submission(pem, secure = true) {
               554,
               "5.6.0 Message must have exactly one From address",
             );
-          const envelopeFrom = s.envelope.mailFrom?.address || "";
-          if (from.toLowerCase() !== envelopeFrom.toLowerCase())
-            throw new Refusal(
-              550,
-              `5.7.1 From address ${from} must match the envelope sender ${envelopeFrom || "(empty)"}. Remove any custom Return-Path`,
-            );
-          let headers = {};
-          for (let [k, v] of m.headers)
-            if (
-              (k.startsWith("x-") || k.startsWith("list-")) &&
-              typeof v === "string"
-            )
-              headers[k] = v;
-          // Mailparser groups List-* fields into structured values. Preserve the
-          // original URI brackets and unfold only legal continuation lines.
-          for (const { key, line } of m.headerLines) {
-            if (!/^list-(unsubscribe(-post)?|help|id)$/.test(key)) continue;
-            headers[key] = line
-              .slice(line.indexOf(":") + 1)
-              .replace(/\r?\n[ \t]+/g, " ")
-              .trim();
-          }
+          // The envelope sender may differ, for example with a Return-Path set in
+          // the client. MailTunnel always sends with its own bounce address.
+          const rawHeaders = passthrough(fields);
+          const value = (name) =>
+            fields
+              .find((field) => field.name.toLowerCase() === name)
+              ?.value.trim();
+          const track = value("x-maileroo-track");
+          const reference = value("x-maileroo-ref-id");
+          const clean = (text) =>
+            typeof text === "string"
+              ? text.replaceAll("\0", "").toWellFormed()
+              : undefined;
+          const label = (text) => clean(text)?.replace(/[\r\n]+/g, " ");
           let credential = await credentialFor(s.user);
           if (!credential || credential.hash !== s.credentialHash)
             throw new Refusal(
@@ -222,31 +218,28 @@ export function submission(pem, secure = true) {
           let job = await prepare(
             {
               from: m.from.value[0],
-              to: m.to?.value,
-              cc: m.cc?.value,
-              reply_to: m.replyTo?.value,
-              plain: m.text,
-              html: m.html,
-              subject: m.subject,
-              headers,
-              tracking:
-                headers["x-maileroo-track"] == null
-                  ? undefined
-                  : headers["x-maileroo-track"] === "yes",
+              plain: clean(m.text),
+              html: clean(m.html),
+              subject: clean(m.subject),
+              rawHeaders,
+              tracking: track == null ? undefined : track === "yes",
               tags: Object.fromEntries(
-                Object.entries(headers)
-                  .filter(([key]) => key.startsWith("x-tag-"))
-                  .map(([key, value]) => [key.slice(6), value]),
+                rawHeaders
+                  .filter(([name]) => /^x-tag-/i.test(name))
+                  .map(([name, text]) => [
+                    name.slice(6).toLowerCase(),
+                    text.replace(/\r\n/g, ""),
+                  ]),
               ),
-              reference_id: /^[a-f0-9]{24}$/i.test(headers["x-maileroo-ref-id"])
-                ? headers["x-maileroo-ref-id"]
+              reference_id: /^[a-f0-9]{24}$/i.test(reference)
+                ? reference
                 : undefined,
               attachments: m.attachments.map((a) => ({
                 content: a.content.toString("base64"),
-                file_name: a.filename || "file",
-                content_type: a.contentType,
+                file_name: label(a.filename) || "file",
+                content_type: label(a.contentType),
                 inline: !!a.cid,
-                content_id: a.cid,
+                content_id: label(a.cid),
               })),
             },
             credential.application ? "app:" + credential.id : "smtp:" + s.user,

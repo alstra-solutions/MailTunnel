@@ -20,9 +20,6 @@ export async function preflight(
   const cfg = config();
   checks.mode = cfg?.mode === "aligned";
   checks.admin = !!(await get("admin"));
-  checks.identities = (await list("Identities")).some((i) =>
-    i.name.endsWith("@" + sender),
-  );
   const domains = await list("Domains");
   checks.domains = domains.length === 1 && domains[0].name === sender;
   checks.signature = await verifyExit(node.name, node.detail, send).then(

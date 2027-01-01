@@ -254,7 +254,7 @@ test(
       [from],
     );
     assert.equal(
-      sent.body.headers["list-unsubscribe"],
+      sent.body.rawHeaders.find(([name]) => name === "List-Unsubscribe")[1],
       "<https://example.org/leave>",
     );
     let { compose } = await import("../queue.js");

@@ -105,7 +105,7 @@ const fields = {
 };
 const hints = {
   Domains: "Sender domain",
-  Identities: "Verified-domain email",
+  Identities: "Optional saved sender, for the tester",
   "Exit Nodes": "DNS-only hostname",
   "SPF Flattening": "Envelope domain",
   "API Keys": "Key label",
@@ -527,7 +527,7 @@ function App() {
       </button>
     );
   }
-  const steps = ["Domains", "Identities", "Exit Nodes", "API Keys"];
+  const steps = ["Domains", "Exit Nodes", "API Keys"];
   return (
     <div className="layout">
       <aside className={menu ? "show" : ""}>
@@ -779,8 +779,9 @@ function App() {
                 and use the same SMTP username and password on any listed host.
               </p>
               <p>
-                Add every From address under Identities, even when its domain is
-                already added. Activity shows refused messages with the reason.
+                Send from any address on a domain that is added and has its DKIM
+                record published. Add a subdomain separately to send from it.
+                Activity shows refused messages with the reason.
               </p>
             </div>
           )}

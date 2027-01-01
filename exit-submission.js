@@ -6,10 +6,14 @@ import { rateLimit } from "express-rate-limit";
 import { Readable } from "node:stream";
 import { find, hash, host, random } from "./db.js";
 import { dispatch } from "./queue.js";
+import { gate } from "./gate.js";
 
 const size = 24e6;
 const maxBody = (size * 4) / 3 + 8192;
 const minute = 60000;
+// Small requests only need a free slot. Large ones share this many bytes.
+const small = 1e6;
+const mailRate = { perMinute: 600, burst: 60, maxWait: 30000 };
 const temporary = { code: 451, message: "4.3.0 Submission unavailable" };
 const rateReply = { code: 454, message: "4.7.0 Submission rate exceeded" };
 const authReply = { code: 535, message: "5.7.8 Invalid credentials" };
@@ -84,9 +88,10 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
   const counters = new Map();
   const failures = new Map();
   const limited = new Map();
+  const paces = new Map();
   const clean = setInterval(() => {
     const now = Date.now();
-    for (const map of [sessions, counters, failures, limited])
+    for (const map of [sessions, counters, failures, limited, paces])
       for (const [key, entry] of map) if (entry.expires <= now) map.delete(key);
   }, minute).unref();
 
@@ -99,6 +104,17 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
       map.set(key, entry);
     }
     return ++entry.count <= limit;
+  }
+  // Spread bursts out instead of refusing them.
+  async function pace(key) {
+    const now = Date.now();
+    const gap = minute / mailRate.perMinute;
+    const last = paces.get(key)?.at || 0;
+    const at = Math.max(last, now - mailRate.burst * gap) + gap;
+    if (at - now > mailRate.maxWait) return false;
+    paces.set(key, { at, expires: at + minute });
+    if (at > now) await new Promise((resolve) => setTimeout(resolve, at - now));
+    return true;
   }
   function locked(key) {
     const entry = failures.get(key);
@@ -136,7 +152,9 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
     const ip = peer.toString();
     const rateIp =
       peer.kind() === "ipv6" ? peer.parts.slice(0, 4).join(":") : ip;
-    if (!count(counters, "command:" + rateIp, minute, 300))
+    // Authenticated commands are limited per credential below.
+    const entry = sessions.get(body.token);
+    if (!entry && !count(counters, "command:" + rateIp, minute, 300))
       return rate(body.exit);
     if (body.command === "auth") {
       if (
@@ -151,8 +169,8 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
       if (
         locked(userKey) ||
         locked(ipKey) ||
-        !count(counters, ipKey, minute, 12) ||
-        !count(counters, userKey, minute, 12)
+        !count(counters, ipKey, minute, 120) ||
+        !count(counters, userKey, minute, 120)
       )
         return rate(body.exit);
       if (sessions.size >= 2048) return temporary;
@@ -179,7 +197,6 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
 
     if (typeof body.token !== "string" || !tokenPattern.test(body.token))
       return { code: 530, message: "5.7.0 Authentication required" };
-    const entry = sessions.get(body.token);
     if (
       !entry ||
       entry.expires <= Date.now() ||
@@ -193,8 +210,9 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
       return accepted;
     }
     const { session } = entry;
-    if (!count(counters, "credential:" + session.user, minute, 1500))
+    if (!count(counters, "credential:" + session.user, minute, 12000))
       return rate(body.exit);
+    entry.expires = Date.now() + 30 * minute;
     if (
       body.command !== "data" &&
       (typeof body.address?.address !== "string" ||
@@ -204,11 +222,7 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
     entry.busy = true;
     try {
       if (body.command === "mail") {
-        if (
-          !count(counters, "mail-ip:" + rateIp, minute, 60) ||
-          !count(counters, "mail-user:" + session.user, minute, 60)
-        )
-          return rate(body.exit);
+        if (!(await pace(session.user))) return rate(body.exit);
         session.envelope = { rcptTo: [] };
         const result = await callback(
           (cb) => smtp.onMailFrom(body.address, session, cb),
@@ -261,7 +275,7 @@ export function exitIntake(listener, lookup = find, send = dispatch) {
 
 export function exitSubmissionRoute(app, intake) {
   let active = 0;
-  let bytes = 0;
+  const large = gate(maxBody * 3);
   const raw = express.raw({
     type: "application/json",
     limit: maxBody,
@@ -269,25 +283,25 @@ export function exitSubmissionRoute(app, intake) {
   });
   app.post(
     "/exit-submission",
-    rateLimit({ windowMs: minute, limit: 2400 }),
-    (req, res, next) => {
+    rateLimit({ windowMs: minute, limit: 24000 }),
+    async (req, res) => {
       const length = Number(req.get("content-length"));
       if (
-        active >= 16 ||
+        active >= 128 ||
         !req.is("application/json") ||
         !Number.isInteger(length) ||
         length <= 0 ||
-        length > maxBody ||
-        bytes + length > maxBody * 3
+        length > maxBody
       )
         return res.sendStatus(503);
       active++;
-      bytes += length;
+      const leave = length > small ? await large(length) : () => {};
       let processing = false;
       const release = () => {
         active--;
-        bytes -= length;
+        leave();
       };
+      if (res.destroyed) return release();
       const disconnected = () => {
         if (!processing) release();
       };

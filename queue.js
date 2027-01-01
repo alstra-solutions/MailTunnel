@@ -1,6 +1,8 @@
 import { detectedNetwork } from "./routing-network.js";
 import { fallbackName, sendRelay } from "./routing-relay.js";
 import { checkRecipients, blocked, normalize } from "./disposable.js";
+import { customHeaders, outgoingHeaders } from "./headers.js";
+import { domainVerified } from "./senders.js";
 import { Refusal } from "./refusal.js";
 import { holding } from "./maintenance.js";
 import { annotate } from "./complaints.js";
@@ -28,7 +30,7 @@ import { sign } from "node:crypto";
 export function email(s) {
   if (
     typeof s !== "string" ||
-    !/^[-a-z0-9_+.%=]{1,64}@[^@]+$/i.test(s) ||
+    !/^[-a-z0-9!#$&'*\/?^`{|}~_+.%=]{1,64}@[^@]+$/i.test(s) ||
     s.includes("..") ||
     s.startsWith(".") ||
     s.includes(".@")
@@ -40,6 +42,13 @@ export function email(s) {
   } catch {
     throw new Refusal(553, "5.1.3 Invalid domain in email address: " + s);
   }
+}
+// Text alternative for HTML-only mail, without style sheets or the page title.
+export function plainText(html) {
+  const document = parse(html);
+  for (const node of document.querySelectorAll("head,style,script,title"))
+    node.remove();
+  return document.structuredText.trim();
 }
 const malformed = (reason) => new Refusal(554, "5.6.0 " + reason);
 const addresses = (a, field) =>
@@ -61,15 +70,16 @@ export async function prepare(m, owner, envelope, submissionExit) {
     cc = addresses(m.cc, "Cc"),
     bcc = addresses(m.bcc, "Bcc");
   const senderHost = sender.split("@")[1];
-  if (!(await find("Domains", senderHost)))
+  const senderDomain = await find("Domains", senderHost);
+  if (!senderDomain)
     throw new Refusal(
       550,
       `5.7.1 Sender domain ${senderHost} is not added in MailTunnel. Add it under Domains or change the From address`,
     );
-  if (!(await find("Identities", sender)))
+  if ((await domainVerified(senderHost, senderDomain)) === false)
     throw new Refusal(
       550,
-      `5.7.1 Sender address ${sender} is not a MailTunnel identity. Its domain is added, but each From address must also be added under Identities`,
+      `5.7.1 Sender domain ${senderHost} is added but not verified. Publish its DKIM record shown under DNS Health`,
     );
   let recipients = [
     ...new Set(
@@ -105,22 +115,15 @@ export async function prepare(m, owner, envelope, submissionExit) {
   }
   let subject = render(m.subject, m.template_data),
     html = render(m.html, m.template_data, true),
-    text = render(m.plain, m.template_data) ?? (html && parse(html).text);
-  if (!subject) throw malformed("Message has no subject");
-  if (subject.length > 255)
-    throw malformed("Subject is longer than 255 characters");
-  if (!(html || text)) throw malformed("Message has no text or HTML body");
-  let headers = {};
-  for (let [key, value] of Object.entries(m.headers || {})) {
-    if (
-      !/^(x-[a-z0-9-]+|list-(unsubscribe(-post)?|id|help))$/i.test(key) ||
-      /^x-(report-abuse|abuse-contact)$/i.test(key) ||
-      typeof value !== "string" ||
-      /[\r\n]/.test(value)
-    )
-      throw malformed("Header is not allowed or is invalid: " + key);
-    headers[key] = value;
+    text = render(m.plain, m.template_data) ?? (html && plainText(html));
+  // The API requires these. Over SMTP a message without them is still valid mail.
+  if (!envelope) {
+    if (!subject) throw malformed("Message has no subject");
+    if (subject.length > 255)
+      throw malformed("Subject is longer than 255 characters");
+    if (!(html || text)) throw malformed("Message has no text or HTML body");
   }
+  const headers = customHeaders(m.headers, m.template_data);
   let attachments = (m.attachments || []).map((a) => {
     if (
       typeof a.content !== "string" ||
@@ -147,16 +150,15 @@ export async function prepare(m, owner, envelope, submissionExit) {
     html,
     text,
     headers,
-    from: addresses(m.from)[0],
+    rawHeaders: m.rawHeaders,
+    from: addresses(m.from, "From")[0],
     to,
     cc,
     replyTo: addresses(m.reply_to, "Reply-To"),
     attachments,
     messageId: "<" + ref + "@" + sender.split("@")[1] + ">",
     tracking:
-      (m.tracking ??
-        (await find("Domains", sender.split("@")[1])).interaction_tracking) ===
-      true,
+      (m.tracking ?? senderDomain.interaction_tracking) === true,
     tags: m.tags,
   };
   if (Buffer.byteLength(JSON.stringify(body)) > 24e6)
@@ -171,11 +173,8 @@ export async function prepare(m, owner, envelope, submissionExit) {
       }[error.message];
       if (reason)
         throw new Refusal(550, `5.1.2 Recipient domain ${name} ${reason}`);
-      throw new Refusal(
-        451,
-        `4.4.3 DNS lookup for recipient domain ${name} failed. Try again later`,
-        { status: 503 },
-      );
+      // A lookup outage is not the sender's problem. The queue holds the message
+      // and looks the domain up again before delivery.
     });
   return { ref, sender, owner, body, recipients, due, submissionExit };
 }
@@ -353,7 +352,7 @@ export async function compose(row, dkim, report) {
     dkim = {
       ...dkim,
       headerFieldNames:
-        "From:Sender:Reply-To:Subject:Date:Message-ID:To:Cc:MIME-Version:Content-Type:Content-Transfer-Encoding:Content-ID:Content-Description:Resent-Date:Resent-From:Resent-Sender:Resent-To:Resent-Cc:Resent-Message-ID:In-Reply-To:References:List-Id:List-Help:List-Unsubscribe:List-Unsubscribe-Post:List-Subscribe:List-Post:List-Owner:List-Archive:OTP-Token:X-Report-Abuse:X-Abuse-Contact:CFBL-Address:CFBL-Feedback-ID",
+        "From:Sender:Reply-To:Subject:Date:Message-ID:To:Cc:MIME-Version:Content-Type:Content-Transfer-Encoding:Content-ID:Content-Description:Resent-Date:Resent-From:Resent-Sender:Resent-To:Resent-Cc:Resent-Message-ID:In-Reply-To:References:List-Id:List-Help:List-Unsubscribe:List-Unsubscribe-Post:List-Subscribe:List-Post:List-Owner:List-Archive:OTP-Token:Feedback-ID:X-Report-Abuse:X-Abuse-Contact:CFBL-Address:CFBL-Feedback-ID",
     };
   }
   let { message } = await nodemailer
@@ -365,7 +364,22 @@ export async function compose(row, dkim, report) {
       disableUrlAccess: true,
       dkim,
     })
-    .sendMail(body);
+    .sendMail({
+      ...body,
+      headers: outgoingHeaders(body),
+      rawHeaders: undefined,
+      // The result is only a composed message. The exit sets the real envelope,
+      // and a passed-through To field need not name a deliverable address.
+      ...(body.rawHeaders && {
+        envelope: { from: body.from.address, to: body.from.address },
+      }),
+      // An empty list would replace the field passed through from the client.
+      ...Object.fromEntries(
+        ["to", "cc", "replyTo"]
+          .filter((field) => !body[field]?.length)
+          .map((field) => [field, undefined]),
+      ),
+    });
   return { raw: message.toString("base64"), links };
 }
 const routingCustomerId = (owner, sender) =>
@@ -547,8 +561,7 @@ export async function tick({
 
   const sender = row.sender.split("@")[1];
   const keys = await find("Domains", sender);
-  if (!keys || !(await find("Identities", row.sender)))
-    return hold("Sender identity");
+  if (!keys) return hold("Sender domain");
   const nodes = (await list("Exit Nodes")).filter(
     (n) =>
       n.detail.paused === false && n.detail.verified && n.detail.authorized,

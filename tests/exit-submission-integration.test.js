@@ -37,8 +37,8 @@ test(
     t.after(() => pool.end());
     await init();
     await add("SMTP", "fixture", { hash: hash("fixture-password") });
-    await add("Domains", "example.net", {});
-    await add("Identities", "sender@example.net", {});
+    await add("Domains", "example.net", { public: "FIXTURE" });
+    await add("Domains", "unverified.example.net", { public: "OTHER" });
     await add("Exit Nodes", exitHost, {
       ip: "127.0.0.1",
       verified: true,
@@ -61,12 +61,17 @@ test(
         const data = {
           MX: { preference: 10, exchange: "mx.recipient.example.net" },
           A: "8.8.8.8",
+          TXT:
+            name === "mt._domainkey.example.net" &&
+            "v=DKIM1; k=rsa; p=FIXTURE",
         }[type];
         const body = dns.encode({
           type: "response",
           id,
           questions,
-          flags: name === "invalid.example.net" ? 3 : 0,
+          flags: /^(invalid|outage)\./.test(name)
+            ? name.startsWith("invalid") ? 3 : 2
+            : 0,
           answers: data ? [{ name, type, ttl: 60, data }] : [],
         });
         const length = Buffer.alloc(2);
@@ -148,7 +153,12 @@ test(
     const ref = result.response.split(" ").at(-1);
     const row = await one("select * from messages where ref=$1", [ref]);
     const campaign = await client.sendMail({
-      from: "Org News <sender@example.net>",
+      // No identity is registered, and the return path differs from From.
+      envelope: {
+        from: "return@other.example.com",
+        to: "visible@recipient.example.net",
+      },
+      from: "Örg News <anything@example.net>",
       to: "visible@recipient.example.net",
       subject: "Campaign",
       text: "Plain",
@@ -159,15 +169,29 @@ test(
         "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
         "X-Listmonk-Campaign": "3a8d681c-0c83-4f5e-932a-f756da2a194a",
         "X-Listmonk-Subscriber": "01071ec5-0af0-4c0c-a916-2b8c40adecd4",
+        "X-Report-Abuse": "https://lists.example.net/abuse",
+        "Feedback-ID": "1:news",
+        Precedence: "bulk",
       },
     });
     const stored = await one("select body from messages where ref=$1", [
       campaign.response.split(" ").at(-1),
     ]);
+    const passed = Object.fromEntries(stored.body.rawHeaders);
     assert.equal(
-      stored.body.headers["list-unsubscribe"],
+      passed["List-Unsubscribe"],
       "<https://lists.example.net/subscription/a/b>",
     );
+    assert.equal(passed["X-Report-Abuse"], "https://lists.example.net/abuse");
+    assert.equal(passed["Feedback-ID"], "1:news");
+    assert.equal(passed.Precedence, "bulk");
+    // A recipient DNS outage must not lose mail from a client without retries.
+    await client.sendMail({
+      ...message,
+      to: "later@outage.example.net",
+      cc: undefined,
+      bcc: undefined,
+    });
     assert.equal(stored.body.html.trim(), "<p>HTML</p>");
     await q("delete from deliveries where ref<>$1", [ref]);
     await q("delete from messages where ref<>$1", [ref]);
@@ -195,9 +219,9 @@ test(
     const single = { ...message, cc: undefined, bcc: undefined };
     for (const [change, responseCode, reason] of [
       [
-        { from: "news@example.net" },
+        { from: "news@sub.example.net" },
         550,
-        /5\.7\.1 Sender address news@example\.net is not a MailTunnel identity.*Identities/,
+        /5\.7\.1 Sender domain sub\.example\.net is not added/,
       ],
       [
         { from: "sender@unknown.example.com" },
@@ -205,28 +229,36 @@ test(
         /5\.7\.1 Sender domain unknown\.example\.com is not added/,
       ],
       [
-        {
-          envelope: {
-            from: "return@example.net",
-            to: "visible@recipient.example.net",
-          },
-        },
+        { from: "news@unverified.example.net" },
         550,
-        /5\.7\.1 From address sender@example\.net must match the envelope sender return@example\.net/,
+        /5\.7\.1 Sender domain unverified\.example\.net is added but not verified/,
       ],
       [
         { to: "refused@invalid.example.net" },
         550,
         /5\.1\.2 Recipient domain invalid\.example\.net does not exist/,
       ],
-      [{ subject: "" }, 554, /5\.6\.0 Message has no subject/],
+      [
+        { raw: "From: sender@example.net\r\nFrom: b@example.net\r\n\r\nx" },
+        554,
+        /5\.6\.0 Message has more than one From header/,
+      ],
     ])
       for (const [transport, via] of [
         [client, exitHost],
         [direct, null],
       ]) {
         await assert.rejects(
-          transport.sendMail({ ...single, ...change }),
+          transport.sendMail({
+            ...single,
+            ...change,
+            ...(change.raw && {
+              envelope: {
+                from: "sender@example.net",
+                to: "visible@recipient.example.net",
+              },
+            }),
+          }),
           (error) =>
             error.responseCode === responseCode && reason.test(error.response),
         );

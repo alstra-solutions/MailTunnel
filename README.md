@@ -12,7 +12,7 @@ Use Docker Compose or an EasyPanel Git Compose service on main. Route HTTPS to a
 - ENROLL_HASH is the lowercase SHA-256 hex digest of a random 32-byte enrollment token represented as hex, hashed without a newline. Keep the original token offline. Register a user-verifying passkey over HTTPS. Only one registration can win the database insert. Sessions expire after eight hours or a restart.
 - UPDATE_HOOK optionally points to an HTTPS POST webhook scoped to redeploy this Git checkout. No Docker socket is needed. TRUSTED_PROXY optionally identifies one immediate proxy address which must strip spoofed Cloudflare headers and accept only Cloudflare traffic. Leave unset otherwise.
 
-Start with docker compose up -d --build. Register sender domains and exact identities. Set up the native receiver before enabling delivery or select legacy mailbox mode. External SMTP settings verify credentials only. For Listmonk select TLS and PLAIN, the generated credential, the exact identity and an accessible implicit TLS port. Maintain consent and unsubscribe handling in the sending application.
+Start with docker compose up -d --build. Register sender domains. Set up the native receiver before enabling delivery or select legacy mailbox mode. External SMTP settings verify credentials only. For Listmonk select TLS and PLAIN, the generated credential, a From address on an added domain and an accessible implicit TLS port. Maintain consent and unsubscribe handling in the sending application.
 
 ## Pairing and DNS
 
@@ -83,7 +83,7 @@ To enable automatic shared SPF management for an already published record, an op
 3. Every delivery has an untracked report footer and signed X-Report-Abuse URL. The random per-attempt reference is in the URL fragment. Only its digest is kept for lookup. Reports require a same-origin confirmation POST, never a GET. Links can be forwarded, so possession alone does not authenticate the reporter. Correlation expires 90 days after queue creation. Keep proxies from logging request bodies or caching report pages.
 4. Review Complaints daily. RFC 5965 reports need multipart/report, a feedback-report part with version, user agent and feedback type, and the original message or its headers. CFBL IDs link to one delivery in the matching domain. Unknown and redacted references remain unlinked. No attachments are opened or retained. Ordinary reports keep up to 600 characters of subject and plain text with best-effort redaction for 30 days. Treat this text as sensitive. CSV excludes notes, tokens and full recipient addresses. Protect database backups and restrict admin access.
 5. Compare the masked destination and reference with Activity. Investigate compromised credentials and stop abusive traffic. Direct and native ARF reports never automatically suppress. Only linked abuse, virus or fraud reports permit a confirmed global suppression. Dismiss unrelated reports. Not-spam reports never undo suppression. Preserve independent ISP channels and the existing authenticated legacy IMAP rules. Total reports include distinct channels, unlinked reports and corrections. Linked delivery counts deduplicate across channels.
-6. Deliverability Tester checks the registered identity against its published domain DKIM key. Send test email submits one generated message through the normal queue. It may wait for DNS or an enabled exit. The Maileroo results URL grants access to third parties, so keep it private. A test may expose headers and report links to the provider.
+6. Deliverability Tester checks a saved identity against its published domain DKIM key. Send test email submits one generated message through the normal queue. It may wait for DNS or an enabled exit. The Maileroo results URL grants access to third parties, so keep it private. A test may expose headers and report links to the provider.
 
 Run TEST_REPORTS=1 with DATABASE_URL pointing to a fresh loopback PostgreSQL database named reportfixture and run node --test tests/features.test.js. The signed bounce fixture also checks ordinary abuse mail. No live test message is required.
 
@@ -109,16 +109,35 @@ TCP 465, 587 and 2525 on the VPS and in the provider firewall.
 
 Use **Enable submission** for that exit. DNS Health shows which of its SMTP
 ports respond with a valid certificate. In the client, use the same SMTP
-credential, sender identity and TLS verification you use for the controller.
+credential, From address and TLS verification you use for the controller.
 Choose implicit TLS on 465 or STARTTLS on 587 or 2525. The SMTP credentials
 page lists the reachable exit endpoints. The controller still validates and
 queues every accepted message, and Activity shows the submission exit.
 
-Every From address must be listed under **Identities**, even when its domain is
-already added. In Listmonk, "Send test e-mail" uses Settings → General → Default
-"from" email, and each campaign has its own From address. A refused message gets
-the same reason through an exit and on the controller, for example
-`550 5.7.1 Sender address news@example.org is not a MailTunnel identity`.
+Any From address on an added domain is accepted once the domain's DKIM record
+is published. Add a subdomain separately to send from it. Identities are
+optional saved senders for the tester. A credential limited to certain domains
+stays limited. The envelope sender may differ from From because MailTunnel
+always uses its own return path.
+
+Custom headers pass through unchanged, including X-*, List-*, Feedback-ID,
+Precedence, Auto-Submitted, Organization, Sender, Reply-To and References.
+Raw UTF-8 values are encoded. MailTunnel writes its own Message-ID, MIME
+structure, DKIM signature and CFBL fields, and drops Bcc, Return-Path, Received,
+ARC, earlier authentication results and X-Maileroo-* control fields. Your own
+X-Report-Abuse and X-Abuse-Contact replace the generated ones. Only malformed
+headers, a second From field, lines over 998 characters that cannot be folded
+and header blocks over 256 KB are refused.
+
+Listmonk does not retry a message after any SMTP error reply, so bursts wait
+instead of being refused. A credential is paced to 600 messages a minute through
+exits after a burst of 60. An exit takes 64 connections, 32 from one address,
+and holds three messages over 256 KB at a time while others wait. Delivery from
+the queue is separate and slower. Pause campaigns before redeploying, because
+messages submitted during a restart get a temporary error.
+
+A refused message gets the same reason through an exit and on the controller,
+for example `550 5.7.1 Sender domain example.com is not added in MailTunnel`.
 Activity lists it as refused, or refused_temporarily for 4xx replies, with the
 reason, sender, recipient, credential and exit, but no subject or content.
 Entries are removed after 30 days. Failed logins get only a generic reply.

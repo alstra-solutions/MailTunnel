@@ -62,7 +62,7 @@ export function logs(app) {
       !deliveries.length ||
       deliveries.some((d) => d.state !== "delivered") ||
       !(await one(
-        "select 1 from resources where kind='Identities' and name=$1",
+        "select 1 from resources where kind='Domains' and name=split_part($1,'@',2)",
         [row.sender],
       ))
     )

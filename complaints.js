@@ -1,3 +1,4 @@
+import { hasHeader } from "./headers.js";
 import express from "express";
 import { rateLimit } from "express-rate-limit";
 import { simpleParser } from "mailparser";
@@ -9,9 +10,13 @@ from complaints c left join deliveries d on d.id=c.delivery left join messages m
 
 export function annotate(body, token, contact, domain) {
   const url = origin + "/report#" + token;
-  body.headers = { ...body.headers, "X-Report-Abuse": url };
+  // A sender's own abuse headers are kept. The footer link is always added.
+  const own = (name) => hasHeader(body, name);
+  const headers = { ...body.headers };
+  if (!own("X-Report-Abuse")) headers["X-Report-Abuse"] = url;
+  if (contact && !own("X-Abuse-Contact")) headers["X-Abuse-Contact"] = contact;
+  body.headers = headers;
   if (contact) {
-    body.headers["X-Abuse-Contact"] = contact;
     if (contact.endsWith("@bounce." + domain)) {
       body.headers["CFBL-Address"] = contact + "; report=arf";
       body.headers["CFBL-Feedback-ID"] = token;
